@@ -7,19 +7,19 @@
 Give it IP addresses, subnets, or domain names. mincmon pings every host continuously and shows a live table of status, latency, packet loss, and a recent-latency history graph per host. It ships as one static binary with no runtime dependencies, for Linux, Windows, and macOS.
 
 ```
-mincmon v1.1.0   probe: ICMP socket   interval 2s   timeout 1s   2026-10-05 15:09:22
+mincmon v1.3.1   view: all   probe: ICMP socket   interval 2s   timeout 1s   confirm 3   2026-12-23 15:09:22
 
-  STATUS   IP ADDRESS            DOMAIN                LATENCY   LOSS     UP   DOWN  HISTORY
-──────────────────────────────────────────────────────────────────────────────────────────────────
-▶ ● UP     192.0.2.10            web.example.com      23.41 ms     0%    128      0  ▃▄▃▅▃▄▃▃█▄▃▃
-  ● UP     192.0.2.11            db.example.com       24.02 ms     5%    125      3  ▃▃×▃▄▃▃▅▃▃▄▃
-  ○ DOWN   192.0.2.12                                        -   100%      0    128  ××××××××××××
-  ● UP     2001:db8::10          web.example.com      25.10 ms     0%    128      0  ▄▃▃▄▃▅▃▃▄▃▃▄
-──────────────────────────────────────────────────────────────────────────────────────────────────
+  STATUS       IP ADDRESS            DOMAIN                LATENCY   LOSS     UP   DOWN  HISTORY
+──────────────────────────────────────────────────────────────────────────────────────────────────────
+▶ ● UP         192.0.2.10            web.example.com      23.41 ms     0%    128      0  ▃▄▃▅▃▄▃▃█▄▃▃
+  ● UP         192.0.2.11            db.example.com       24.02 ms     5%    125      3  ▃▃×▃▄▃▃▅▃▃▄▃
+  ○ DOWN       192.0.2.12                                        -   100%      0    128  ××××××××××××
+  ● UP         2001:db8::10          web.example.com      25.10 ms     0%    128      0  ▄▃▃▄▃▅▃▃▄▃▃▄
+──────────────────────────────────────────────────────────────────────────────────────────────────────
 UP: 3   DOWN: 1   PENDING: 0   TOTAL: 4   sort: added
-192.0.2.10 web.example.com UP for 4m16s (since 15:05:06)
+192.0.2.10 web.example.com via system DNS UP for 4m16s (since 15:05:06)
 
-a add  r remove  d delete sel  s save  l load  o/O sort  / filter  ↑↓ select  q quit
+tab view  a add  r remove  d delete  s save  l load  / filter  p pause  o/O sort  ? help  q quit
 ```
 
 ## Features
@@ -95,7 +95,7 @@ Run with no arguments to be asked interactively. Type the targets, or `load` to 
 
 ```
 $ mincmon
-mincmon v1.1.0  (probe: ICMP socket)
+mincmon v1.3.1  (probe: ICMP socket)
 
 Input IP addresses, subnets, and/or domains to monitor, or enter 'load' to load an existing save:
 > 192.0.2.10, 10.0.0.0/24, example.com
@@ -119,7 +119,7 @@ Flags must come before the targets.
 | `-f file` | | Load hosts from a `.ml.txt` monitor list (can be combined with targets). |
 | `-i interval` | `2s` | Time between probes, per host. |
 | `-t timeout` | `1s` | How long to wait for a reply. |
-| `--resolver IPs` | ask | DNS server(s) for domains, comma separated, or `system`. |
+| `--resolver IPs` | ask | DNS server(s) for domains, comma separated, or `system`. Always queried on port 53; an invalid address or another port is an error. |
 | `--records types` | ask | Record types to resolve: `A`, `AAAA`, or `both`. |
 | `--confirm n` | `3` | Consecutive probes (1–10) needed to confirm a state change before it counts as a delta. `1` = react to a single probe. Changeable live with `c`. |
 | `--backend name` | `auto` | Force a probe backend: `auto`, `icmp`, `raw`, or `exec`. |
@@ -160,8 +160,8 @@ mincmon starts in the **all view** (the classic table). `Tab` cycles **all → u
 - **Baseline, silently.** The first probe of each host — whenever it was added — sets its state without fanfare. The up/down/all views and the counts under the table show that baseline as soon as it exists.
 - **Confirmed changes only.** A host must answer (or miss) `--confirm` consecutive probes (default 3, key `c` changes it live, 1–10) before its state flips. While a flip is gathering evidence the status shows e.g. `UP ?2/3`; sparkline and loss still show every raw probe.
 - **The feed.** Each confirmed flip adds one newest-first line: when, which host, `DOWN→UP`, and how long it spent in the previous state (`(was down 4m32s)`). The last **500** events are kept (the header notes how many earlier ones were dropped). When you're in another view, the title bar shows a **`⚠ N new`** badge; opening deltas clears it.
-- **Flapping.** 4 confirmed changes within 5 minutes marks a host **FLAPPING** (4 within 1 minute escalates to **RAPID**): the feed gets one “started flapping” line instead of a line per flip, and a “settled as UP/DOWN” line after 5 stable minutes (2 for RAPID), with the number of changes that happened while flapping.
-- **Subnet clusters.** Below the feed, hosts that came from a subnet or range are grouped under a collapsed line (`▸ 10.0.0.0/24 — 180 up · 74 down`) in the order their subnets were first added. `Enter` expands/collapses a cluster inline; hosts with no origin (single IPs, domains, loaded lists) sit flat below the clusters. `Enter` on a feed line jumps to that host in the all view.
+- **Flapping.** 4 confirmed changes within 5 minutes marks a host **FLAPPING** (4 within 1 minute escalates to **RAPID**): the feed gets one “started flapping” line instead of a line per flip, and a “settled as UP/DOWN” line after 5 stable minutes (2 for RAPID), with the number of changes that happened while flapping. A change takes `--confirm` probes, so with slow probing these times grow in step (at `-i 60s` and the default confirm: 18 minutes for RAPID, 36 for FLAPPING, and the same to settle).
+- **Subnet clusters.** Below the feed, hosts that came from a subnet or range are grouped under a collapsed line (`▸ 10.0.0.0/24 — 180 up · 74 down`) in the order their subnets were first added. `Enter` expands/collapses a cluster inline; hosts with no origin (single IPs, domains, loaded lists) sit flat below the clusters. `Enter` on a feed line jumps to that host in the all view. Filtering (`/`) opens the clusters that contain matching hosts and shows just those.
 - **Report.** `S` saves the feed as a plain-text report — header (time, probing parameters, current up/down/flapping counts) plus one line per event, e.g. `2026-11-11 09:41:03  192.168.1.5  DOWN→UP  (was down 4m32s)`. `s` still saves `.ml.txt` host lists.
 
 Removal is not a delta, and neither is the silent baseline of a host added mid-session.
@@ -177,7 +177,7 @@ Removal is not a delta, and neither is the silent baseline of a host added mid-s
 | `Home` `End` / `g` `G` | Jump to the first or last row. |
 | `a` | Add targets (same prompts as at startup). |
 | `r` | Remove hosts by IP, range, subnet, or domain label. Leave blank to remove the selected host. |
-| `d` / `Delete` | Remove the selected host immediately. |
+| `d` / `Delete` | Remove the selected host immediately. Does nothing if no host is selected. |
 | `s` | Save the current hosts to a `.ml.txt` file. |
 | `S` | Save the delta report (state-change log) as a plain-text file. |
 | `l` | Load a `.ml.txt` file from the current directory, or by path. |
@@ -190,17 +190,19 @@ Removal is not a delta, and neither is the silent baseline of a host added mid-s
 | `?` | Toggle the full-screen key reference. |
 | `q` / `Ctrl+C` | Quit. |
 
-In a prompt, `Enter` submits and `Esc` cancels.
+In a prompt, `Enter` submits and `Esc` cancels. Text typed before a prompt has opened is put into it; use `Ctrl+C` to quit while mincmon is working.
+
+The selection follows its host as rows are re-sorted. If the host leaves the view (it was removed, or it comes up while you're in `down`), nothing is selected until you press `↑` or `↓`, so a key never acts on whichever host moved into its place. On the top line of `deltas`, a new event also drops the selection, which keeps the feed live.
 
 ### Columns
 
-- **STATUS:** `● UP`, `○ DOWN`, or `◌ PENDING` (not probed yet), plus `?n/N` while a state change is being confirmed (n of N consecutive probes seen) and `FLAPPING` / `RAPID` for hosts changing too often.
+- **STATUS:** `● UP`, `○ DOWN`, or `◌ PENDING` (not probed yet), plus `?n/N` while a state change is being confirmed (n of N consecutive probes seen) and `FLAPPING` / `RAPID` for hosts changing too often. Below 120 columns only one marker fits: `FLAP` / `RAPID` if the host is flapping, otherwise `?n/N`.
 - **LATENCY:** round-trip time of the last successful probe.
 - **LOSS:** share of lost probes among the last 60.
 - **UP / DOWN:** total successful and failed probes since the host was added.
 - **HISTORY:** recent round-trip times, newest on the right, scaled to each host's own peak. `×` marks a lost probe.
 
-The line under the table shows the selected host's state and when that state began, plus the last probe error if there was one other than a plain timeout. It also shows the host's RTT min/avg/max, jitter, and total probes sent over the last 60 probes.
+The line under the table shows the selected host's state and when that state began, plus the last probe error if there was one other than a plain timeout. It also shows the host's RTT min/avg/max and jitter (the average change from one reply to the next) over the last 60 probes, and the total number of probes sent.
 
 ## Monitor list files
 
@@ -213,7 +215,9 @@ Saved lists are plain text with the `.ml.txt` extension. Each line holds one hos
 2001:db8::10,web.example.com, www.example.com
 ```
 
-Lines are split on the **first** comma only. If one IP was resolved from several domains, its label lists them all (`web.example.com, www.example.com`). A segment after the **last** comma that parses as an IP address is the resolver (domain names can never be IPs, so merged labels are never mistaken for one). Lines with an invalid IP are skipped.
+Lines are split on the **first** comma only. If one IP was resolved from several domains, its label lists them all (`web.example.com, www.example.com`). A segment after the **last** comma that parses as an IP address is the resolver (domain names can never be IPs, so merged labels are never mistaken for one). Lines with an invalid IP are skipped, and so are comment lines starting with `#`.
+
+Saving over an existing file keeps its permissions. It also keeps its comments, each above the host it preceded, unless the two lists have no host in common.
 
 The resolver field is provenance: re-resolving a domain (`R`, blank resolver) queries the server that originally produced it — or the system resolver when omitted. Lists saved by older versions (two fields only) load unchanged.
 

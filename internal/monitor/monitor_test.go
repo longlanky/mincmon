@@ -133,7 +133,7 @@ func TestConfirmAndBaseline(t *testing.T) {
 }
 
 func TestFlapSlowAndSettle(t *testing.T) {
-	m := New(stuck{}, time.Hour, time.Second)
+	m := New(stuck{}, 2*time.Second, time.Second)
 	defer m.Stop()
 	m.SetConfirm(1)
 	now := fakeClock(m)
@@ -182,7 +182,7 @@ func TestFlapSlowAndSettle(t *testing.T) {
 }
 
 func TestFlapRapidAndSettle(t *testing.T) {
-	m := New(stuck{}, time.Hour, time.Second)
+	m := New(stuck{}, 2*time.Second, time.Second)
 	defer m.Stop()
 	m.SetConfirm(1)
 	now := fakeClock(m)
@@ -282,5 +282,138 @@ func TestTargetAndSetDomain(t *testing.T) {
 	}
 	if m.SetDomain(netip.MustParseAddr("192.0.2.99"), "x.example.com") {
 		t.Fatal("SetDomain returned true for unmonitored addr")
+	}
+}
+
+func TestStartDelay(t *testing.T) {
+	for _, c := range []struct {
+		i        int
+		interval time.Duration
+		want     time.Duration
+	}{
+		{0, time.Minute, 0},
+		{39, time.Minute, 1950 * time.Millisecond}, // bounded by startSpread
+		{39, 400 * time.Millisecond, 390 * time.Millisecond},
+		{40, time.Minute, 0},
+	} {
+		if got := startDelay(c.i, c.interval); got != c.want {
+			t.Errorf("startDelay(%d, %v) = %v, want %v", c.i, c.interval, got, c.want)
+		}
+	}
+}
+
+// recorder counts probes per address.
+type recorder struct {
+	mu sync.Mutex
+	n  map[netip.Addr]int
+}
+
+func (r *recorder) Probe(_ context.Context, a netip.Addr, _ time.Duration) (time.Duration, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.n[a]++
+	return time.Millisecond, nil
+}
+func (*recorder) Name() string { return "recorder" }
+func (*recorder) Close() error { return nil }
+
+// take returns the number of hosts probed and the most probes any host got
+// since the last call.
+func (r *recorder) take() (hosts, most int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, n := range r.n {
+		hosts++
+		most = max(most, n)
+	}
+	r.n = map[netip.Addr]int{}
+	return hosts, most
+}
+
+func hosts(n int) []targets.Target {
+	var ts []targets.Target
+	for i := range n {
+		ts = append(ts, targets.Target{Addr: netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)})})
+	}
+	return ts
+}
+
+// A host added on its own must not wait for a slot of an earlier batch.
+func TestSingleAddProbedAtOnce(t *testing.T) {
+	r := &recorder{n: map[netip.Addr]int{}}
+	m := New(r, time.Hour, time.Second)
+	defer m.Stop()
+	m.Add(hosts(39))
+	time.Sleep(20 * time.Millisecond)
+	r.take()
+	late := netip.MustParseAddr("192.0.2.1")
+	m.Add([]targets.Target{{Addr: late}})
+	time.Sleep(200 * time.Millisecond)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.n[late] != 1 {
+		t.Errorf("added host probed %d times within 200ms, want 1", r.n[late])
+	}
+}
+
+// Resume must spread the probes out again, once per host.
+func TestResumeStaggers(t *testing.T) {
+	const n = 200
+	r := &recorder{n: map[netip.Addr]int{}}
+	m := New(r, 800*time.Millisecond, time.Second)
+	defer m.Stop()
+	m.Add(hosts(n))
+	time.Sleep(900 * time.Millisecond)
+	m.Pause()
+	time.Sleep(900 * time.Millisecond) // every worker reaches the gate
+	r.take()
+	m.Resume()
+	time.Sleep(200 * time.Millisecond) // a quarter of the interval
+	if got, most := r.take(); got == 0 || got > n*3/4 || most != 1 {
+		t.Errorf("200ms after resume: %d of %d hosts probed, at most %d times each", got, n, most)
+	}
+	time.Sleep(1100 * time.Millisecond) // over a full interval
+	if got, _ := r.take(); got != n {
+		t.Errorf("a full interval later: %d of %d hosts probed", got, n)
+	}
+}
+
+// A host flipping as fast as confirmation allows must be caught at any
+// probing speed, and stay flapping while it keeps going.
+func TestFlapAtAnyInterval(t *testing.T) {
+	for _, interval := range []time.Duration{time.Second, 5 * time.Second, 34 * time.Second, time.Minute, time.Hour} {
+		m := New(stuck{}, interval, time.Second)
+		now := fakeClock(m)
+		a := netip.MustParseAddr("10.0.0.4")
+		m.Add([]targets.Target{{Addr: a}})
+		m.record(a, time.Millisecond, nil) // baseline UP
+		for i := range 60 {
+			*now = now.Add(interval)
+			if (i/DefaultConfirm)%2 == 0 {
+				m.record(a, 0, probe.ErrTimeout)
+			} else {
+				m.record(a, time.Millisecond, nil)
+			}
+		}
+		if s := m.Snapshot()[0]; s.Flap != FlapRapid {
+			t.Errorf("interval %v: tier = %q after %d changes", interval, s.Flap, s.Changes)
+		}
+		ev, _, _ := m.Events()
+		if ev[0].Kind != EventFlapRapid {
+			t.Errorf("interval %v: last event %q, want the start of rapid flapping", interval, ev[0].Line())
+		}
+		m.Stop()
+	}
+}
+
+func TestRTT(t *testing.T) {
+	ms := time.Millisecond
+	got := Status{History: []time.Duration{10 * ms, -1, 14 * ms, 12 * ms, 24 * ms}}.RTT()
+	want := RTTStats{Count: 4, Min: 10 * ms, Avg: 15 * ms, Max: 24 * ms, Jitter: 6 * ms} // (4+2+12)/3
+	if got != want {
+		t.Errorf("RTT = %+v, want %+v", got, want)
+	}
+	if got := (Status{History: []time.Duration{-1}}).RTT(); got != (RTTStats{}) {
+		t.Errorf("RTT without replies = %+v", got)
 	}
 }

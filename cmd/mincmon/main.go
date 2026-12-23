@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -84,28 +83,14 @@ func run() int {
 
 	dns := app.DNSOptions{}
 	if *resolvers != "" {
-		dns.ResolversSet = true
-		if !strings.EqualFold(strings.TrimSpace(*resolvers), "system") {
-			for _, r := range strings.Split(*resolvers, ",") {
-				r = strings.TrimSpace(r)
-				if r == "" {
-					continue
-				}
-				// Tolerate host:port? Strip a trailing :port for now;
-				// custom DNS ports are not yet supported (always 53).
-				if ap, err := netip.ParseAddrPort(r); err == nil {
-					r = ap.Addr().String()
-				}
-				a, err := netip.ParseAddr(r)
-				if err != nil {
-					return fail("invalid resolver %q", r)
-				}
-				dns.Resolvers = append(dns.Resolvers, a.WithZone(""))
-			}
+		rs, err := app.ParseResolvers(*resolvers)
+		if err != nil {
+			return fail("%v", err)
 		}
+		dns.ResolversSet, dns.Resolvers = true, rs
 	}
 	if *records != "" {
-		wantA, wantAAAA, err := app.ParseRecordsStrict(*records)
+		wantA, wantAAAA, err := app.ParseRecords(*records)
 		if err != nil {
 			return fail("%v", err)
 		}

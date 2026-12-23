@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"mincmon/internal/monitor"
 	"mincmon/internal/resolve"
@@ -132,20 +133,20 @@ func ResolveEntries(entries []targets.Entry, p Prompter, opt DNSOptions, sess *S
 	}
 	resolvers := opt.Resolvers
 	if !opt.ResolversSet {
-		raw, err := p.Prompt("Domains detected: DNS resolver IP(s), comma separated, " +
+		var err error
+		resolvers, _, err = askResolvers(p, "Domains detected: DNS resolver IP(s), comma separated, "+
 			"or blank for the system resolver: ")
 		if err != nil {
 			return nil, err
 		}
-		resolvers = parseResolvers(raw, p)
 	}
 	wantA, wantAAAA := opt.WantA, opt.WantAAAA
 	if !opt.RecordsSet {
-		raw, err := p.Prompt("Resolve A records, AAAA records, or leave blank for both: ")
+		var err error
+		wantA, wantAAAA, err = askRecords(p)
 		if err != nil {
 			return nil, err
 		}
-		wantA, wantAAAA = ParseRecords(raw)
 	}
 	for _, d := range domains {
 		results := resolve.DomainDetailed(d, resolvers, wantA, wantAAAA)
@@ -311,25 +312,94 @@ func SaveReport(m *monitor.Monitor, p Prompter) string {
 	return fmt.Sprintf("Saved %d delta event(s) to %s", len(events), path)
 }
 
-// ParseRecords maps "A", "AAAA", "both"/blank to record types. Invalid
-// input falls back to "both" so interactive users are never blocked on a
-// typo (the strict variant reports it instead).
-func ParseRecords(s string) (wantA, wantAAAA bool) {
-	wantA, wantAAAA, _ = ParseRecordsStrict(s)
-	return wantA, wantAAAA
+// ParseRecords maps "A", "AAAA", "both"/blank, or a list like "A, AAAA" to
+// record types, in any case.
+func ParseRecords(s string) (wantA, wantAAAA bool, err error) {
+	words := strings.FieldsFunc(strings.ToUpper(s), func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+	if len(words) == 0 {
+		return true, true, nil
+	}
+	for _, w := range words {
+		switch w {
+		case "A":
+			wantA = true
+		case "AAAA":
+			wantAAAA = true
+		case "BOTH":
+			wantA, wantAAAA = true, true
+		default:
+			return false, false, fmt.Errorf("invalid record types %q: want A, AAAA or both", s)
+		}
+	}
+	return wantA, wantAAAA, nil
 }
 
-// ParseRecordsStrict is like ParseRecords but reports invalid input.
-func ParseRecordsStrict(s string) (wantA, wantAAAA bool, err error) {
-	switch t := strings.ToUpper(strings.TrimSpace(s)); t {
-	case "A":
-		return true, false, nil
-	case "AAAA":
-		return false, true, nil
-	case "", "BOTH", "A,AAAA", "AAAA,A":
+// askRecords asks which record types to resolve. A typo falls back to both,
+// with a note, so it never blocks the user or resolves nothing.
+func askRecords(p Prompter) (wantA, wantAAAA bool, err error) {
+	raw, err := p.Prompt("Resolve A records, AAAA records, or leave blank for both: ")
+	if err != nil {
+		return false, false, err
+	}
+	wantA, wantAAAA, err = ParseRecords(raw)
+	if err != nil {
+		p.Notify("! " + err.Error() + "; resolving both.")
 		return true, true, nil
-	default:
-		return false, false, fmt.Errorf("invalid record types %q: want A, AAAA or both", s)
+	}
+	return wantA, wantAAAA, nil
+}
+
+// ParseResolvers parses a comma-separated list of DNS server IPs. "system"
+// on its own means the system resolver and returns an empty list. Anything
+// else invalid is an error, never a silent fallback: using another server
+// than the one asked for gives wrong answers on split-horizon DNS and can
+// leak internal names.
+func ParseResolvers(raw string) ([]netip.Addr, error) {
+	if strings.EqualFold(strings.TrimSpace(raw), "system") {
+		return nil, nil
+	}
+	var out []netip.Addr
+	for _, r := range strings.Split(raw, ",") {
+		if r = strings.TrimSpace(r); r == "" {
+			continue
+		}
+		a, err := netip.ParseAddr(r)
+		if err != nil {
+			ap, perr := netip.ParseAddrPort(r)
+			if perr != nil {
+				return nil, fmt.Errorf("invalid resolver %q: want an IP address, or \"system\" on its own", r)
+			}
+			if ap.Port() != 53 {
+				return nil, fmt.Errorf("resolver %q: custom DNS ports are not supported, only 53", r)
+			}
+			a = ap.Addr()
+		}
+		out = append(out, a.WithZone(""))
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no resolver IP given")
+	}
+	return out, nil
+}
+
+// askResolvers asks for DNS servers until the answer is blank, "system" or a
+// valid list. blank reports an empty answer, whose meaning is the caller's;
+// an empty list otherwise means the system resolver.
+func askResolvers(p Prompter, question string) (resolvers []netip.Addr, blank bool, err error) {
+	for {
+		raw, err := p.Prompt(question)
+		if err != nil {
+			return nil, false, err
+		}
+		if strings.TrimSpace(raw) == "" {
+			return nil, true, nil
+		}
+		resolvers, err := ParseResolvers(raw)
+		if err != nil {
+			p.Notify("! " + err.Error())
+			continue
+		}
+		return resolvers, false, nil
 	}
 }
 
@@ -374,21 +444,35 @@ func Remove(m *monitor.Monitor, p Prompter, selected netip.Addr) string {
 		if !selected.IsValid() {
 			return "Remove cancelled."
 		}
-		raw = selected.String()
+		return RemoveHost(m, selected)
 	}
 	return RemoveMatching(m, raw)
 }
 
-// normAddr strips zones from IPv4 and unmaps 4-in-6 so comparisons work
-// regardless of how the address was typed.
-func normAddr(a netip.Addr) netip.Addr {
-	if a.Is4In6() {
-		a = a.Unmap()
+// RemoveHost removes exactly addr, zone included: the host under the cursor.
+func RemoveHost(m *monitor.Monitor, addr netip.Addr) string {
+	t, _ := m.Target(addr)
+	if len(m.Remove([]netip.Addr{addr})) == 0 {
+		return fmt.Sprintf("Host %s is no longer monitored.", addr)
 	}
-	if a.Is4() {
-		return a.WithZone("")
+	if t.Domain != "" {
+		return fmt.Sprintf("Removed %s (%s).", addr, t.Domain)
 	}
-	return a.WithZone("")
+	return fmt.Sprintf("Removed %s.", addr)
+}
+
+// normAddr unmaps 4-in-6 and drops the zone, for matching hosts against
+// input that names no zone.
+func normAddr(a netip.Addr) netip.Addr { return a.Unmap().WithZone("") }
+
+// sameHost reports whether typed names the monitored address a. A zone in
+// typed must match, so fe80::1%eth0 is not fe80::1%eth1; without one, the
+// address matches in every zone.
+func sameHost(typed, a netip.Addr) bool {
+	if typed.Zone() != "" {
+		return typed == a
+	}
+	return normAddr(typed) == normAddr(a)
 }
 
 // RemoveMatching removes hosts inside any listed network, or labelled with
@@ -404,7 +488,7 @@ func RemoveMatching(m *monitor.Monitor, raw string) string {
 					drop = append(drop, t.Addr)
 				}
 			case e.Single:
-				if normAddr(t.Addr) == normAddr(e.Addr) {
+				if sameHost(e.Addr, t.Addr) {
 					drop = append(drop, t.Addr)
 				}
 			case e.Range:
@@ -581,28 +665,20 @@ func Reresolve(m *monitor.Monitor, p Prompter, opt DNSOptions) string {
 	case opt.ResolversSet:
 		override, useOverride = opt.Resolvers, true
 	default:
-		raw, err := p.Prompt("Resolver: blank = each domain's original, \"system\", or IP(s) comma separated: ")
+		rs, blank, err := askResolvers(p, "Resolver: blank = each domain's original, \"system\", or IP(s) comma separated: ")
 		if err != nil {
 			return "Re-resolve cancelled."
 		}
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			// per-domain provenance (the default)
-		} else if strings.EqualFold(raw, "system") {
-			override, useOverride = nil, true
-		} else {
-			override = parseResolvers(raw, p)
-			useOverride = true
-		}
+		override, useOverride = rs, !blank // blank: per-domain provenance
 	}
 
 	wantA, wantAAAA := opt.WantA, opt.WantAAAA
 	if !opt.RecordsSet {
-		raw, err := p.Prompt("Resolve A records, AAAA records, or leave blank for both: ")
+		var err error
+		wantA, wantAAAA, err = askRecords(p)
 		if err != nil {
 			return "Re-resolve cancelled."
 		}
-		wantA, wantAAAA = ParseRecords(raw)
 	}
 
 	var ts []targets.Target
@@ -637,21 +713,6 @@ func Reresolve(m *monitor.Monitor, p Prompter, opt DNSOptions) string {
 		changed, len(selected), len(added))
 }
 
-func parseResolvers(raw string, p Prompter) []netip.Addr {
-	var resolvers []netip.Addr
-	for _, r := range strings.Split(raw, ",") {
-		if r = strings.TrimSpace(r); r == "" {
-			continue
-		}
-		if a, err := netip.ParseAddr(r); err == nil {
-			resolvers = append(resolvers, a.WithZone(""))
-		} else {
-			p.Notify(fmt.Sprintf("! ignoring invalid resolver %q", r))
-		}
-	}
-	return resolvers
-}
-
 var ptrLookup = resolve.PTR
 
 // ResolvePTR looks up reverse DNS (PTR) hostnames for selected and sets
@@ -667,16 +728,11 @@ func ResolvePTR(m *monitor.Monitor, p Prompter, opt DNSOptions, selected netip.A
 
 	resolvers := opt.Resolvers
 	if !opt.ResolversSet {
-		raw, err := p.Prompt(fmt.Sprintf(
+		var err error
+		resolvers, _, err = askResolvers(p, fmt.Sprintf(
 			"PTR lookup for %s — DNS resolver IP(s), comma separated, or blank for system: ", selected))
 		if err != nil {
 			return "PTR lookup cancelled."
-		}
-		raw = strings.TrimSpace(raw)
-		if raw == "" || strings.EqualFold(raw, "system") {
-			resolvers = nil
-		} else {
-			resolvers = parseResolvers(raw, p)
 		}
 	}
 

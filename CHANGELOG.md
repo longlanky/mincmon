@@ -1,5 +1,31 @@
 # ✨ mincmon Changelog
 
+## v1.3.1 — Safer selection, honest errors & narrow terminals 🛠️
+*Patch release: bug fixes only. `.ml.txt` lists, flags and keys stay compatible.*
+
+> End-user TL;DR: `d` now only ever deletes the host you selected, typos in the DNS prompts no longer resolve nothing or go to the wrong server, and the important parts of the screen fit in 80 columns.
+
+### 🐛 Critical bugs fixed
+
+* 🎯 **`d` could delete the wrong host.** The cursor kept its row number when rows shifted, so if the selected host left the `up`/`down` view, or a new event arrived in `deltas`, the next `d` hit its neighbour. The selection now follows the host; if the host is gone, nothing is selected until you press `↑`/`↓`.
+* 🏠 **Deleting `fe80::1%eth0` also removed `fe80::1%eth1`.** `d`, and `r` with a zone, now remove exactly that host. `r` with a plain `fe80::1` still matches every zone.
+* 🏷️ **A typo at the record-type prompt resolved nothing** (broken since v1.2.0), and at startup that ended the program. It now says so and resolves both types. `A, AAAA` with a space works too.
+* 🔎 **A mistyped resolver silently became the system resolver,** which could give wrong answers or leak internal names. The prompts now ask again. `--resolver 1.1.1.1:5353` is refused instead of quietly using port 53, and `system` is accepted at every resolver prompt.
+* 🐧 **`ping` fallback errors looked like outages.** If the `ping` binary can't run (no permission, network unreachable), the host's detail line now shows its message.
+* 🌊 **Resuming from pause sent every probe at once, twice.** Resume now spreads them out like a normal start.
+
+### 🎨 Smaller fixes
+
+* 🖥️ **Narrow terminals:** the view, `⏸ PAUSED` and `⚠ N new` now come first in the title, and `? help  q quit` always show in the hint bar.
+* 📐 **Steady columns:** the STATUS column has a fixed width, so the table no longer jumps when a host is confirming a change, and `PENDING` is no longer cut off.
+* 🧭 **Flap detection works at any interval.** It could never trigger with `-i` above about 33s (6.6s for RAPID). The windows now grow with the interval and `--confirm`; defaults are unchanged.
+* ⏱️ **First probes go out within 2 seconds** at any interval. With `-i 60s` a new host could wait 58 seconds for its first probe.
+* 🔍 **Filtering `deltas` finds hosts inside collapsed subnets,** and also matches by state.
+* ⌨️ **`?` closes the help it opened.** Text typed quickly after a shortcut (`a` then an address) goes into the prompt instead of triggering other keys, such as `q`.
+* ↩️ **`Enter` on an event of a removed host** says so instead of selecting an unrelated host. If a filter hides the host, the filter is cleared.
+* 💾 **Saving over a list keeps its permissions and `#` comments.** A `0600` file used to become world-readable.
+* 📈 **Jitter is now the average change between consecutive replies,** not max minus min.
+
 ## v1.3.0 — Delta monitoring, reverse DNS lookup & GPL-3.0 licensing
 
 ### 🔔 Delta monitoring & UI

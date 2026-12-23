@@ -93,6 +93,27 @@ func stripForExec(a netip.Addr) netip.Addr {
 // won't match, in which case wall-clock time is used.
 var latencyRE = regexp.MustCompile(`(?i)time\s*[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms`)
 
+// exitError tells "no reply" from "ping could not run". Exit codes differ
+// between ping implementations, but all of them report an unanswered probe on
+// stdout only, so anything on stderr (no permission, network unreachable,
+// bad option) is a real error.
+func exitError(err error) error {
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) {
+		return err
+	}
+	var lines []string
+	for _, l := range strings.Split(string(ee.Stderr), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) == 0 {
+		return ErrTimeout
+	}
+	return errors.New(strings.Join(lines, "; "))
+}
+
 func (p *execProber) Probe(ctx context.Context, addr netip.Addr, timeout time.Duration) (time.Duration, error) {
 	select {
 	case execSem <- struct{}{}:
@@ -107,11 +128,10 @@ func (p *execProber) Probe(ctx context.Context, addr netip.Addr, timeout time.Du
 	out, err := cmd.Output()
 	elapsed := time.Since(start)
 	if err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return 0, ErrTimeout
 		}
-		return 0, err
+		return 0, exitError(err)
 	}
 	m := latencyRE.FindSubmatch(out)
 	if m == nil {

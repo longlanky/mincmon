@@ -7,6 +7,10 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -68,5 +72,34 @@ func TestConcurrentShared(t *testing.T) {
 	wg.Wait()
 	if fails > 0 {
 		t.Errorf("%d/200 loopback probes failed", fails)
+	}
+}
+
+// A ping binary that cannot run must not look like an unanswered probe.
+func TestExecErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell script as ping")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	probe := func(script string) error {
+		for _, name := range []string{"ping", "ping6"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p, err := newExec(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = p.Probe(context.Background(), netip.MustParseAddr("192.0.2.1"), time.Second)
+		return err
+	}
+	if err := probe("echo '1 packets transmitted, 0 received, 100% packet loss'; exit 1"); !errors.Is(err, ErrTimeout) {
+		t.Errorf("no reply: %v, want ErrTimeout", err)
+	}
+	err := probe("echo 'ping: socket: Operation not permitted' >&2; exit 2")
+	if err == nil || errors.Is(err, ErrTimeout) || !strings.Contains(err.Error(), "Operation not permitted") {
+		t.Errorf("no permission: %v, want ping's message", err)
 	}
 }

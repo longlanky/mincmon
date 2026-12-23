@@ -4,9 +4,13 @@
 package store
 
 import (
+	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+
+	"mincmon/internal/targets"
 )
 
 func TestRoundTrip(t *testing.T) {
@@ -64,5 +68,38 @@ func TestInfraList(t *testing.T) {
 	got, _ := os.ReadFile(dst)
 	if string(got) != string(orig) {
 		t.Errorf("round trip of infra.ml.txt changed contents:\n%s\n---\n%s", orig, got)
+	}
+}
+
+func TestSaveOverExisting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x"+Ext)
+	old := "# office\n10.0.0.1,a.com\n# printers\n10.0.0.2,\n10.0.0.3,\n# end\n"
+	save := func(want string, addrs ...string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var items []targets.Target
+		for _, a := range addrs {
+			items = append(items, targets.Target{Addr: netip.MustParseAddr(a)})
+		}
+		if _, err := Save(path, items); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(path); string(got) != want {
+			t.Errorf("saving %v wrote %q, want %q", addrs, got, want)
+		}
+	}
+	save("# office\n10.0.0.1,\n# printers\n10.0.0.2,\n10.0.0.3,\n# end\n", "10.0.0.1", "10.0.0.2", "10.0.0.3")
+	// Comments of removed hosts move to the next one still listed.
+	save("# office\n# printers\n10.0.0.3,\n10.0.0.9,\n# end\n", "10.0.0.3", "10.0.0.9")
+	// An unrelated list replaces the file completely.
+	save("192.0.2.1,\n", "192.0.2.1")
+
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(path)
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("mode after save = %v, %v, want 0600", fi.Mode().Perm(), err)
+		}
 	}
 }

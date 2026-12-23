@@ -87,9 +87,20 @@ func parseTrailingResolver(s string) (netip.Addr, bool) {
 // the number of rows written. An empty list writes an empty file. Rows
 // with a recorded resolver get an optional third field (ip,domain,resolver);
 // system-resolved rows stay two-field, so old files round-trip unchanged.
+//
+// Saving over an existing file keeps its permissions and, when the two lists
+// share a host, its "#" comment lines.
 func Save(path string, items []targets.Target) (int, error) {
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
+	}
+	before, trailing := keepComments(path, items)
 	var b strings.Builder
 	for _, t := range items {
+		for _, c := range before[t.Addr] {
+			b.WriteString(c + "\n")
+		}
 		b.WriteString(t.Addr.String())
 		b.WriteByte(',')
 		b.WriteString(t.Domain)
@@ -98,6 +109,9 @@ func Save(path string, items []targets.Target) (int, error) {
 			b.WriteString(t.Resolver.String())
 		}
 		b.WriteByte('\n')
+	}
+	for _, c := range trailing {
+		b.WriteString(c + "\n")
 	}
 	dir := filepath.Dir(path)
 	if dir == "" {
@@ -117,13 +131,51 @@ func Save(path string, items []targets.Target) (int, error) {
 	if err := tmp.Close(); err != nil {
 		return 0, err
 	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
+	if err := os.Chmod(tmpName, mode); err != nil {
 		return 0, err
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return 0, fmt.Errorf("rename temp save file: %w", err)
 	}
 	return len(items), nil
+}
+
+// keepComments reads the comment lines of the list at path and decides where
+// they go when items replace it: each stays above the host it preceded, or,
+// if that host is gone, above the next one that is still listed. Comments
+// with no such host are trailing. A list sharing no host with items is a
+// different list, so nothing is kept.
+func keepComments(path string, items []targets.Target) (before map[netip.Addr][]string, trailing []string) {
+	old, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil
+	}
+	listed := map[netip.Addr]bool{}
+	for _, t := range items {
+		listed[t.Addr] = true
+	}
+	before = map[netip.Addr][]string{}
+	placed := map[netip.Addr]bool{}
+	var pending []string
+	for _, line := range strings.Split(string(old), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "#") {
+			pending = append(pending, line)
+			continue
+		}
+		ipS, _, _ := strings.Cut(line, ",")
+		ip, err := netip.ParseAddr(strings.TrimSpace(ipS))
+		if err != nil || !listed[ip] || placed[ip] {
+			continue
+		}
+		placed[ip] = true
+		before[ip] = pending
+		pending = nil
+	}
+	if len(placed) == 0 {
+		return nil, nil
+	}
+	return before, pending
 }
 
 // List returns the .ml.txt files in the current directory, sorted.

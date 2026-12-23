@@ -22,7 +22,7 @@ import (
 )
 
 // Version is shown in the title bar.
-const Version = "1.3.0"
+const Version = "1.3.1"
 
 var (
 	stTitle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("14"))
@@ -114,10 +114,21 @@ type deltaRow struct {
 	ev     monitor.Event
 	origin string
 	status monitor.Status
+	open   bool // cluster: its hosts are listed below it
 	up     int
 	down   int
 	pend   int
 	flap   int
+}
+
+// rowID identifies a line independently of its position, so the selection
+// can follow it when rows are added, removed or re-sorted. The zero value
+// means nothing has been selected yet.
+type rowID struct {
+	kind   rowKind
+	seq    uint64
+	origin string
+	addr   netip.Addr
 }
 
 type Model struct {
@@ -138,7 +149,9 @@ type Model struct {
 	expanded  map[string]bool
 	cursor    int
 	offset    int
-	selAddr   netip.Addr
+	sel       rowID      // line under the cursor
+	selAddr   netip.Addr // host that line names, if any; keys act on it
+	detached  bool       // the selected line is gone: nothing is selected
 	sortKey   sortKey
 	sortDesc  bool
 
@@ -147,6 +160,7 @@ type Model struct {
 	filterInput textinput.Model
 
 	busy    bool
+	ahead   string // typed while a flow was busy, for its next prompt
 	prompt  *promptReq
 	help    bool
 	input   textinput.Model
@@ -190,6 +204,7 @@ func (m Model) Init() tea.Cmd { return tick() }
 // "return m, m.run(...)" copies m before busy=true takes effect.
 func startFlow(m *Model, f func(app.Prompter) string) tea.Cmd {
 	m.busy = true
+	m.ahead = ""
 	m.notes = nil
 	m.message = ""
 	p := m.prompter
@@ -212,7 +227,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.input.Width = max(10, msg.Width-4)
-		m.clamp()
+		m.scroll()
 		return m, nil
 
 	case tickMsg:
@@ -230,7 +245,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Copy: msg is a loop variable; taking &msg directly aliases it.
 		req := msg
 		m.prompt = &req
-		m.input.SetValue("")
+		m.input.SetValue(m.ahead)
+		m.input.CursorEnd()
+		m.ahead = ""
 		return m, m.input.Focus()
 
 	case noteMsg:
@@ -239,6 +256,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case actionDone:
 		m.busy = false
+		m.ahead = ""
 		m.prompt = nil
 		m.message = strings.Join(append(m.notes, string(msg)), "\n")
 		m.notes = nil
@@ -267,6 +285,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, cmd)
 			}
 			return model, tea.Batch(cmds...)
+		}
+		// A flow is about to prompt (or working): text typed meanwhile is
+		// meant for its prompt, not for the shortcut keys.
+		if m.busy && (msg.Type == tea.KeyRunes || msg.Type == tea.KeySpace) {
+			m.ahead += string(msg.Runes)
+			return m, nil
 		}
 		return m.updateNormal(msg)
 	}
@@ -302,23 +326,20 @@ func (m Model) updateFilter(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.filterInput.Blur()
 		m.filterInput.SetValue("")
 		m.filter = ""
-		m.refresh()
+		m.refilter()
 		return m, nil
 	}
 	var cmd tea.Cmd
 	m.filterInput, cmd = m.filterInput.Update(msg)
 	m.filter = m.filterInput.Value()
-	m.refresh()
+	m.refilter()
 	return m, cmd
 }
 
 func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
-	// Any key closes the help overlay ("?" re-opens it).
+	// Any key closes the help overlay, "?" included.
 	if m.help {
-		if key == "?" {
-			return m, nil
-		}
 		m.help = false
 		return m, nil
 	}
@@ -326,19 +347,14 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "q":
 		return m, tea.Quit
 	case "tab":
-		m.view = (m.view + 1) % numViews
-		m.cursor, m.offset = 0, 0
-		m.refresh()
+		m.switchView((m.view + 1) % numViews)
 		return m, nil
 	case "shift+tab":
-		m.view = (m.view + numViews - 1) % numViews
-		m.cursor, m.offset = 0, 0
-		m.refresh()
+		m.switchView((m.view + numViews - 1) % numViews)
 		return m, nil
 	case "enter":
-		if m.view == viewDeltas {
+		if m.view == viewDeltas && !m.busy {
 			m.enterDelta()
-			return m, nil
 		}
 		return m, nil
 	case "up", "k":
@@ -381,9 +397,15 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		cmd := startFlow(&m, func(p app.Prompter) string { return app.Remove(mon, p, sel) })
 		return m, cmd
 	case "d", "delete":
-		if m.selAddr.IsValid() {
-			m.message = app.RemoveMatching(mon, m.selAddr.String())
-			m.refresh()
+		if !m.selAddr.IsValid() {
+			m.message = "No host selected."
+			return m, nil
+		}
+		was := m.sel
+		m.message = app.RemoveHost(mon, m.selAddr)
+		m.refresh()
+		if m.detached && was.kind != rowEvent {
+			m.clamp() // the deleted row's neighbour takes over
 		}
 	case "s":
 		cmd := startFlow(&m, func(p app.Prompter) string { return app.Save(mon, p) })
@@ -426,7 +448,7 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		m.filter = ""
 		m.filterInput.SetValue("")
-		m.refresh()
+		m.refilter()
 	}
 	return m, nil
 }
@@ -438,7 +460,7 @@ func (m Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 // enterDelta applies Enter in the deltas view: a cluster header toggles
 // expanded/collapsed; a feed event jumps to its host in the All view.
 func (m *Model) enterDelta() {
-	if m.cursor < 0 || m.cursor >= len(m.drows) {
+	if m.detached || m.cursor < 0 || m.cursor >= len(m.drows) {
 		return
 	}
 	r := m.drows[m.cursor]
@@ -450,11 +472,61 @@ func (m *Model) enterDelta() {
 		m.expanded[r.origin] = !m.expanded[r.origin]
 		m.refresh()
 	case rowEvent:
-		m.selAddr = r.ev.Addr
-		m.view = viewAll
-		m.cursor, m.offset = 0, 0
-		m.refresh()
+		if _, ok := m.mon.Target(r.ev.Addr); !ok {
+			m.message = fmt.Sprintf("Host %s is no longer monitored.", r.ev.Addr)
+			return
+		}
+		m.switchView(viewAll)
+		if !m.selectHost(r.ev.Addr) { // hidden by the filter
+			m.filter = ""
+			m.filterInput.SetValue("")
+			m.refresh()
+			m.selectHost(r.ev.Addr)
+		}
 	}
+}
+
+// switchView shows v from the top, keeping the selected host selected if v
+// lists it.
+func (m *Model) switchView(v viewMode) {
+	keep := m.selAddr
+	m.view = v
+	m.cursor, m.offset = 0, 0
+	m.sel, m.detached = rowID{}, false
+	m.refresh()
+	if v != viewDeltas && keep.IsValid() {
+		m.selectHost(keep)
+	}
+}
+
+// selectHost moves the selection to addr in a table view, if it is listed.
+func (m *Model) selectHost(addr netip.Addr) bool {
+	for i, s := range m.rows {
+		if s.Addr == addr {
+			m.cursor = i
+			m.clamp()
+			return true
+		}
+	}
+	return false
+}
+
+// refilter refreshes after the user changed the filter. If that hid the
+// selected line, the first match is selected.
+func (m *Model) refilter() {
+	m.refresh()
+	if m.detached {
+		m.cursor, m.offset = 0, 0
+		m.clamp()
+	}
+}
+
+// hostMatches reports whether a host matches the lower-case filter f by IP,
+// domain or state.
+func hostMatches(s monitor.Status, f string) bool {
+	return f == "" || strings.Contains(s.Addr.String(), f) ||
+		strings.Contains(strings.ToLower(s.Domain), f) ||
+		strings.Contains(strings.ToLower(s.State.String()), f)
 }
 
 func (m *Model) refresh() {
@@ -479,9 +551,7 @@ func (m *Model) refresh() {
 		if !stateOK(s) {
 			continue
 		}
-		if f == "" || strings.Contains(s.Addr.String(), f) ||
-			strings.Contains(strings.ToLower(s.Domain), f) ||
-			strings.Contains(strings.ToLower(s.State.String()), f) {
+		if hostMatches(s, f) {
 			rows = append(rows, s)
 		}
 	}
@@ -499,25 +569,67 @@ func (m *Model) refresh() {
 			m.rows[i], m.rows[j] = m.rows[j], m.rows[i]
 		}
 	}
-	// Keep the same host selected across re-sorts and removals (table
-	// views only; the deltas cursor addresses feed/cluster lines).
+	m.track()
+}
+
+// idAt returns the identity of line i of the current view.
+func (m *Model) idAt(i int) rowID {
 	if m.view != viewDeltas {
-		for i, s := range m.rows {
-			if s.Addr == m.selAddr {
-				m.cursor = i
+		return rowID{kind: rowHost, addr: m.rows[i].Addr}
+	}
+	switch r := m.drows[i]; r.kind {
+	case rowEvent:
+		return rowID{kind: rowEvent, seq: r.ev.Seq, addr: r.ev.Addr}
+	case rowCluster:
+		return rowID{kind: rowCluster, origin: r.origin}
+	default:
+		return rowID{kind: r.kind, origin: r.origin, addr: r.status.Addr}
+	}
+}
+
+// track keeps the same line selected after the rows changed under the
+// cursor. If that line is gone nothing is selected until the user moves:
+// the row that slid into its place must not become the target of a key
+// meant for the old one.
+//
+// On the first line of the deltas view the user is watching the feed, so
+// there a new event drops the selection instead of dragging the view down.
+func (m *Model) track() {
+	if !m.detached && m.sel != (rowID{}) {
+		at := -1
+		for i := range m.curLen() {
+			if m.idAt(i) == m.sel {
+				at = i
 				break
 			}
 		}
+		deltas := m.view == viewDeltas
+		switch {
+		case at < 0 || (deltas && m.cursor == 0 && at > 0):
+			m.detached = true
+			m.sel, m.selAddr = rowID{}, netip.Addr{}
+		default:
+			if deltas && m.offset > 0 {
+				m.offset += at - m.cursor // keep its place on screen
+			}
+			m.cursor = at
+		}
 	}
-	m.clamp()
+	if !m.detached && m.sel == (rowID{}) {
+		m.clamp() // first rows: select the top one
+		return
+	}
+	m.scroll()
 }
 
 // buildDeltas rebuilds the deltas line list: feed events (newest first),
 // then one collapsed cluster per origin in first-seen order (expanded
-// clusters inline their hosts, sorted by IP), then origin-less hosts.
+// clusters inline their hosts, sorted by IP), then origin-less hosts. A
+// filter that matches hosts but not their origin opens the cluster to show
+// just those hosts.
 func (m *Model) buildDeltas() {
 	f := strings.ToLower(m.filter)
-	match := func(s string) bool { return f == "" || strings.Contains(strings.ToLower(s), f) }
+	match := func(s string) bool { return strings.Contains(strings.ToLower(s), f) }
 	var rows []deltaRow
 	for _, e := range m.events {
 		if match(e.Addr.String()) || match(e.Domain) || match(e.Origin) ||
@@ -554,20 +666,29 @@ func (m *Model) buildDeltas() {
 				cr.flap++
 			}
 		}
-		if match(o) || f == "" {
-			rows = append(rows, cr)
+		cr.open = m.expanded[o]
+		if !match(o) {
+			var hits []monitor.Status
+			for _, s := range hosts {
+				if hostMatches(s, f) {
+					hits = append(hits, s)
+				}
+			}
+			if len(hits) == 0 {
+				continue
+			}
+			hosts, cr.open = hits, true
 		}
-		if m.expanded[o] {
+		rows = append(rows, cr)
+		if cr.open {
 			sort.SliceStable(hosts, func(i, j int) bool { return hosts[i].Addr.Less(hosts[j].Addr) })
 			for _, s := range hosts {
-				if match(s.Addr.String()) || match(s.Domain) {
-					rows = append(rows, deltaRow{kind: rowHost, origin: o, status: s})
-				}
+				rows = append(rows, deltaRow{kind: rowHost, origin: o, status: s})
 			}
 		}
 	}
 	for _, s := range flat {
-		if match(s.Addr.String()) || match(s.Domain) {
+		if hostMatches(s, f) {
 			rows = append(rows, deltaRow{kind: rowFlat, status: s})
 		}
 	}
@@ -610,39 +731,31 @@ func (m *Model) curLen() int {
 }
 
 func (m *Model) move(delta int) {
+	if m.detached && delta > 0 {
+		delta-- // the row now at the cursor is already the next one
+	}
 	m.cursor += delta
 	m.clamp()
 }
 
+// clamp selects the line under the cursor, after bringing the cursor into
+// range. A cluster header names no host.
 func (m *Model) clamp() {
-	n := len(m.rows)
-	if m.view == viewDeltas {
-		n = len(m.drows)
+	n := m.curLen()
+	m.cursor = max(0, min(m.cursor, n-1))
+	m.detached = false
+	m.sel = rowID{}
+	if n > 0 {
+		m.sel = m.idAt(m.cursor)
 	}
-	if m.cursor >= n {
-		m.cursor = n - 1
-	}
-	if m.cursor < 0 {
-		m.cursor = 0
-	}
-	if n == 0 {
-		m.selAddr = netip.Addr{}
-	} else if m.view == viewDeltas {
-		// Delete/detail act on the host under the cursor when the line
-		// names one; a cluster header names none.
-		r := m.drows[m.cursor]
-		switch r.kind {
-		case rowEvent:
-			m.selAddr = r.ev.Addr
-		case rowHost, rowFlat:
-			m.selAddr = r.status.Addr
-		default:
-			m.selAddr = netip.Addr{}
-		}
-	} else {
-		m.selAddr = m.rows[m.cursor].Addr
-	}
-	vis := m.tableRows()
+	m.selAddr = m.sel.addr
+	m.scroll()
+}
+
+// scroll keeps the cursor in range and on screen without selecting.
+func (m *Model) scroll() {
+	n, vis := m.curLen(), m.tableRows()
+	m.cursor = max(0, min(m.cursor, n-1))
 	if m.cursor < m.offset {
 		m.offset = m.cursor
 	}
@@ -677,7 +790,7 @@ func (m Model) bottomLines() []string {
 		for _, n := range m.notes {
 			out = append(out, stMsg.Render(n))
 		}
-		out = append(out, stMsg.Render("Working…"))
+		out = append(out, stMsg.Render("Working…")+stDim.Render("  (ctrl+c quits)"))
 	case m.filtering:
 		out = append(out, m.filterInput.View(), stDim.Render("enter: keep filter   esc: clear"))
 	default:
@@ -686,14 +799,30 @@ func (m Model) bottomLines() []string {
 				out = append(out, stMsg.Render(l))
 			}
 		}
-		k := func(key, label string) string { return stKey.Render(key) + " " + label }
-		out = append(out, strings.Join([]string{
-			k("tab", "view"), k("a", "add"), k("r", "remove"), k("d", "delete sel"), k("s", "save"),
-			k("S", "report"), k("l", "load"), k("R", "re-resolve"), k("n", "ptr"), k("p", "pause"), k("c", "confirm"),
-			k("o/O", "sort"), k("/", "filter"), k("?", "help"), k("↑↓", "select"), k("q", "quit"),
-		}, "  "))
+		out = append(out, m.hintBar())
 	}
 	return out
+}
+
+// hintBar lists as many keys as fit the width, most useful first. Help and
+// quit are always shown: help lists the rest.
+func (m Model) hintBar() string {
+	k := func(key, label string) string { return stKey.Render(key) + " " + label }
+	always := k("?", "help") + "  " + k("q", "quit")
+	room := m.width - ansi.StringWidth(always)
+	var b strings.Builder
+	for _, h := range []string{
+		k("tab", "view"), k("a", "add"), k("r", "remove"), k("d", "delete"), k("s", "save"), k("l", "load"),
+		k("/", "filter"), k("p", "pause"), k("o/O", "sort"), k("R", "re-resolve"), k("n", "ptr"),
+		k("S", "report"), k("c", "confirm"), k("↑↓", "select"),
+	} {
+		h += "  "
+		if room -= ansi.StringWidth(h); room < 0 {
+			break
+		}
+		b.WriteString(h)
+	}
+	return b.String() + always
 }
 
 // headerLines is the number of lines above the table rows.
@@ -714,15 +843,23 @@ func (m Model) tableRows() int {
 
 type cols struct{ ip, dom, hist, status int }
 
+// The STATUS column has a fixed width so the table doesn't shift whenever a
+// host starts confirming a change. Narrow terminals get a compact form.
+const (
+	statusFull    = 21 // "○ DOWN FLAPPING ?9/10"
+	statusCompact = 12 // "○ DOWN RAPID", "○ DOWN ?9/10"
+	fullWidth     = 120
+)
+
 func (m Model) layout() cols {
 	ipW, domW := len("IP ADDRESS")+1, len("DOMAIN")+1 // +1 for the sort arrow
-	statusW := 8
+	statusW := statusFull
+	if m.width < fullWidth {
+		statusW = statusCompact
+	}
 	for _, s := range m.all {
 		ipW = max(ipW, len(s.Addr.String()))
 		domW = max(domW, ansi.StringWidth(s.Domain))
-		if s.CandCount > 0 || s.Flap != monitor.FlapNone {
-			statusW = 19 // "○ DOWN FLAPPING ?2/3" fits
-		}
 	}
 	ipW, domW = min(ipW, 39), min(domW, 28)
 	// gutter 2 + status + latency 10 + loss 6 + up 7 + down 7 + spaces
@@ -744,10 +881,19 @@ func (m Model) layout() cols {
 }
 
 // statusText is the STATUS column text: state plus any confirming
-// progress ("?2/3") and flap tier markers.
-func (m Model) statusText(s monitor.Status) string {
+// progress ("?2/3") and flap tier markers. The compact form shows one
+// marker, flapping first; the detail line always has both.
+func (m Model) statusText(s monitor.Status, width int) string {
 	_, sym := stateStyle(s.State)
 	t := sym + " " + s.State.String()
+	if width < statusFull {
+		switch s.Flap {
+		case monitor.FlapSlow:
+			return t + " FLAP"
+		case monitor.FlapRapid:
+			return t + " RAPID"
+		}
+	}
 	if s.Flap != monitor.FlapNone {
 		t += " " + s.Flap.String()
 	}
@@ -774,7 +920,7 @@ func (m Model) hostRow(s monitor.Status, selected bool, c cols) string {
 	if s.Domain != "" {
 		dom = stDomain.Render(dom)
 	}
-	line := gutter + st.Render(pad(m.statusText(s), c.status)) + " " + ip + " " + dom + " " +
+	line := gutter + st.Render(pad(m.statusText(s, c.status), c.status)) + " " + ip + " " + dom + " " +
 		lpad(lat, 10) + " " + lpad(fmt.Sprintf("%.0f%%", s.Loss()*100), 6) +
 		lpad(fmt.Sprint(s.OK), 7) + lpad(fmt.Sprint(s.Fail), 7)
 	if c.hist > 0 {
@@ -871,16 +1017,17 @@ func (m Model) View() string {
 	c := m.layout()
 	var lines []string
 
-	title := stTitle.Render("mincmon v"+Version) + stDim.Render(fmt.Sprintf(
-		"   probe: %s   interval %s   timeout %s   confirm %d   view: %s   %s",
-		m.mon.ProberName(), m.mon.Interval, m.mon.Timeout, m.mon.Confirm(), viewNames[m.view],
-		time.Now().Format("2006-01-02 15:04:05")))
-	if unseen := int(m.latestSeq - m.seenSeq); unseen > 0 && m.view != viewDeltas {
-		title += "   " + stDown.Render(fmt.Sprintf("⚠ %d new", unseen))
-	}
+	// Alerts come before the settings: a narrow terminal cuts the end off.
+	title := stTitle.Render("mincmon v"+Version) + stDim.Render("   view: "+viewNames[m.view])
 	if m.mon.Paused() {
 		title += "   " + stPending.Render("⏸ PAUSED")
 	}
+	if unseen := int(m.latestSeq - m.seenSeq); unseen > 0 && m.view != viewDeltas {
+		title += "   " + stDown.Render(fmt.Sprintf("⚠ %d new", unseen))
+	}
+	title += stDim.Render(fmt.Sprintf("   probe: %s   interval %s   timeout %s   confirm %d   %s",
+		m.mon.ProberName(), m.mon.Interval, m.mon.Timeout, m.mon.Confirm(),
+		time.Now().Format("2006-01-02 15:04:05")))
 	lines = append(lines, title)
 	if m.hint != "" {
 		lines = append(lines, stMsg.Render("! "+m.hint))
@@ -919,24 +1066,29 @@ func (m Model) View() string {
 	vis := m.tableRows()
 	end := min(m.curLen(), m.offset+vis)
 	for i := m.offset; i < end; i++ {
+		selected := i == m.cursor && !m.detached
 		if m.view != viewDeltas {
-			lines = append(lines, m.hostRow(m.rows[i], i == m.cursor, c))
+			lines = append(lines, m.hostRow(m.rows[i], selected, c))
 			continue
 		}
 		r := m.drows[i]
 		switch r.kind {
 		case rowEvent:
 			line := "  " + feedLine(r.ev)
-			if i == m.cursor {
+			if selected {
 				line = stSel.Render("▶ ") + feedLine(r.ev)
 			}
 			lines = append(lines, line)
 		case rowCluster:
 			mark := "▸"
-			if m.expanded[r.origin] {
+			if r.open {
 				mark = "▾"
 			}
-			line := fmt.Sprintf("  %s %s — %s · %s", mark, r.origin,
+			gutter, origin := "  ", r.origin
+			if selected {
+				gutter, origin = stSel.Render("▶ "), stSel.Render(origin)
+			}
+			line := fmt.Sprintf("%s%s %s — %s · %s", gutter, mark, origin,
 				stUp.Render(fmt.Sprintf("%d up", r.up)), stDown.Render(fmt.Sprintf("%d down", r.down)))
 			if r.pend > 0 {
 				line += fmt.Sprintf(" · %s", stPending.Render(fmt.Sprintf("%d pending", r.pend)))
@@ -944,12 +1096,9 @@ func (m Model) View() string {
 			if r.flap > 0 {
 				line += fmt.Sprintf(" · %s", stDown.Render(fmt.Sprintf("%d flapping", r.flap)))
 			}
-			if i == m.cursor {
-				line = stSel.Render(line)
-			}
 			lines = append(lines, line)
 		default: // rowHost, rowFlat
-			lines = append(lines, m.hostRow(r.status, i == m.cursor, c))
+			lines = append(lines, m.hostRow(r.status, selected, c))
 		}
 	}
 	if m.curLen() == 0 {
@@ -1003,6 +1152,12 @@ func (m Model) View() string {
 }
 
 func (m Model) detailLine() string {
+	if m.detached {
+		if m.curLen() == 0 {
+			return ""
+		}
+		return stDim.Render("nothing selected, the list changed (↑/↓ to select)")
+	}
 	if m.view == viewDeltas {
 		if m.cursor < 0 || m.cursor >= len(m.drows) {
 			return ""
@@ -1058,26 +1213,9 @@ func (m Model) detailFor(s monitor.Status) string {
 	if s.Err != "" {
 		d += stDown.Render("   error: " + s.Err)
 	}
-	// RTT statistics over the history window (successful probes only).
-	var min, max, sum time.Duration
-	cnt := 0
-	for _, h := range s.History {
-		if h < 0 {
-			continue
-		}
-		if cnt == 0 || h < min {
-			min = h
-		}
-		if cnt == 0 || h > max {
-			max = h
-		}
-		sum += h
-		cnt++
-	}
-	if cnt > 0 {
+	if r := s.RTT(); r.Count > 0 {
 		d += stDim.Render(fmt.Sprintf("   rtt min/avg/max: %s / %s / %s   jitter %s   sent %d",
-			fmtLatency(min), fmtLatency(sum/time.Duration(cnt)), fmtLatency(max),
-			fmtLatency(max-min), s.OK+s.Fail))
+			fmtLatency(r.Min), fmtLatency(r.Avg), fmtLatency(r.Max), fmtLatency(r.Jitter), s.OK+s.Fail))
 	}
 	return d
 }
@@ -1085,7 +1223,7 @@ func (m Model) detailFor(s monitor.Status) string {
 // helpView is the full-screen key reference (? toggles it).
 func (m Model) helpView() string {
 	k := func(key, desc string) string {
-		return "  " + stKey.Render(pad(key, 12)) + stDim.Render(desc)
+		return "  " + stKey.Render(pad(key, 17)) + stDim.Render(desc)
 	}
 	rows := [][2]string{
 		{"tab / shift+tab", "cycle view: all → up → down → deltas (deltas is the change feed + subnet clusters)"},

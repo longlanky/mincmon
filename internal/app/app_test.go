@@ -5,6 +5,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -240,5 +241,87 @@ func TestResolvePTR(t *testing.T) {
 	opt := DNSOptions{ResolversSet: true, Resolvers: []netip.Addr{p("8.8.8.8")}}
 	if msg := ResolvePTR(m, sFlag, opt, withHost); !strings.Contains(msg, "Updated hostname") || len(sFlag.shown) != 1 || gotResolvers[0] != p("8.8.8.8") {
 		t.Errorf("flag resolver: msg=%q shown=%v resolvers=%v", msg, sFlag.shown, gotResolvers)
+	}
+}
+
+func TestParseRecords(t *testing.T) {
+	for in, want := range map[string][2]bool{
+		"": {true, true}, " both ": {true, true}, "a": {true, false}, "AAAA": {false, true},
+		"a, aaaa": {true, true}, "AAAA A": {true, true},
+	} {
+		if a, aaaa, err := ParseRecords(in); err != nil || a != want[0] || aaaa != want[1] {
+			t.Errorf("ParseRecords(%q) = %v %v %v, want %v", in, a, aaaa, err, want)
+		}
+	}
+	for _, in := range []string{"ipv4", "AAA", "a, x"} {
+		if _, _, err := ParseRecords(in); err == nil {
+			t.Errorf("ParseRecords(%q) accepted", in)
+		}
+	}
+	// At the prompt a typo must resolve both, not nothing.
+	s := &script{answers: []string{"ipv4"}}
+	if a, aaaa, err := askRecords(s); !a || !aaaa || err != nil || !strings.Contains(s.shown[1], "resolving both") {
+		t.Errorf("askRecords typo = %v %v %v, shown %q", a, aaaa, err, s.shown)
+	}
+}
+
+func TestResolvers(t *testing.T) {
+	for in, want := range map[string]string{
+		"system": "[]", " System ": "[]", "1.1.1.1, 2606:4700::1,": "[1.1.1.1 2606:4700::1]",
+		"1.1.1.1:53": "[1.1.1.1]", "[2606:4700::1]:53": "[2606:4700::1]",
+	} {
+		if got, err := ParseResolvers(in); err != nil || fmt.Sprint(got) != want {
+			t.Errorf("ParseResolvers(%q) = %v, %v, want %s", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"1.1.1", "1.1.1.1:5353", "1.1.1.1, 8.8.8", "system, 1.1.1.1", ","} {
+		if got, err := ParseResolvers(in); err == nil {
+			t.Errorf("ParseResolvers(%q) = %v, want an error", in, got)
+		}
+	}
+	// A typo asks again instead of using the system resolver.
+	s := &script{answers: []string{"10.0.0", "10.0.0.53"}}
+	got, blank, err := askResolvers(s, "resolver? ")
+	if err != nil || blank || fmt.Sprint(got) != "[10.0.0.53]" || len(s.shown) != 3 {
+		t.Errorf("askResolvers = %v %v %v, shown %q", got, blank, err, s.shown)
+	}
+	if got, blank, err := askResolvers(&script{answers: []string{" "}}, ""); got != nil || !blank || err != nil {
+		t.Errorf("blank answer = %v %v %v", got, blank, err)
+	}
+}
+
+func TestRemoveZones(t *testing.T) {
+	eth0, eth1 := netip.MustParseAddr("fe80::1%eth0"), netip.MustParseAddr("fe80::1%eth1")
+	fresh := func() *monitor.Monitor {
+		m := monitor.New(noop{}, time.Hour, time.Second)
+		t.Cleanup(m.Stop)
+		m.Add([]targets.Target{{Addr: eth0}, {Addr: eth1, Domain: "gw"}})
+		return m
+	}
+	left := func(m *monitor.Monitor) string {
+		var out []string
+		for _, t := range m.Targets() {
+			out = append(out, t.Addr.String())
+		}
+		return strings.Join(out, " ")
+	}
+	m := fresh()
+	if RemoveMatching(m, "fe80::1%eth0"); left(m) != "fe80::1%eth1" {
+		t.Errorf("typed zone: left %q", left(m))
+	}
+	m = fresh()
+	if RemoveMatching(m, "fe80::1"); left(m) != "" {
+		t.Errorf("no zone: left %q", left(m))
+	}
+	m = fresh()
+	if msg := RemoveHost(m, eth1); left(m) != "fe80::1%eth0" || msg != "Removed fe80::1%eth1 (gw)." {
+		t.Errorf("RemoveHost: left %q, msg %q", left(m), msg)
+	}
+	if msg := RemoveHost(m, eth1); !strings.Contains(msg, "no longer monitored") {
+		t.Errorf("RemoveHost twice: %q", msg)
+	}
+	m = fresh() // blank answer removes just the selected host
+	if Remove(m, &script{answers: []string{""}}, eth0); left(m) != "fe80::1%eth1" {
+		t.Errorf("blank remove: left %q", left(m))
 	}
 }

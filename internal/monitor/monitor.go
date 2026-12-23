@@ -28,10 +28,18 @@ const EventCap = 500
 // to confirm a state change when none is configured.
 const DefaultConfirm = 3
 
+// startSpread is the longest a batch of new hosts takes to send its first
+// probes, however long the interval is.
+const startSpread = 2 * time.Second
+
+// staggerSlots is how many start slots a batch is divided into.
+const staggerSlots = 40
+
 // Flap thresholds: a host is FLAPPING after FlapSlowCount confirmed
 // changes within FlapSlowWindow, and RAPID after FlapRapidCount within
 // FlapRapidWindow. A flapping host settles after staying in one confirmed
-// state for its tier's settle window.
+// state for its tier's settle window. The windows are minimums: see
+// flapWindowsLocked for how they grow with slow probing.
 const (
 	FlapSlowCount   = 4
 	FlapSlowWindow  = 5 * time.Minute
@@ -155,6 +163,42 @@ func (s Status) Loss() float64 {
 	return float64(lost) / float64(len(s.History))
 }
 
+// RTTStats summarises the successful probes in the history window.
+type RTTStats struct {
+	Count         int
+	Min, Avg, Max time.Duration
+	// Jitter is the mean absolute difference between consecutive replies.
+	Jitter time.Duration
+}
+
+// RTT computes round-trip statistics over the history window. Lost probes
+// are skipped.
+func (s Status) RTT() RTTStats {
+	var st RTTStats
+	var sum, diffs, prev time.Duration
+	for _, h := range s.History {
+		if h < 0 {
+			continue
+		}
+		if st.Count == 0 {
+			st.Min, st.Max = h, h
+		} else {
+			st.Min, st.Max = min(st.Min, h), max(st.Max, h)
+			diffs += (h - prev).Abs()
+		}
+		sum += h
+		prev = h
+		st.Count++
+	}
+	if st.Count > 0 {
+		st.Avg = sum / time.Duration(st.Count)
+	}
+	if st.Count > 1 {
+		st.Jitter = diffs / time.Duration(st.Count-1)
+	}
+	return st
+}
+
 type host struct {
 	Status
 	cancel context.CancelFunc
@@ -171,13 +215,12 @@ type Monitor struct {
 	Timeout  time.Duration
 	prober   probe.Prober
 
-	mu       sync.RWMutex
-	order    []netip.Addr
-	hosts    map[netip.Addr]*host
-	spawnSeq int
-	ctx      context.Context
-	stop     context.CancelFunc
-	wg       sync.WaitGroup
+	mu    sync.RWMutex
+	order []netip.Addr
+	hosts map[netip.Addr]*host
+	ctx   context.Context
+	stop  context.CancelFunc
+	wg    sync.WaitGroup
 
 	confirm  int
 	events   []Event // chronological, oldest first, capped at EventCap
@@ -230,10 +273,8 @@ func (m *Monitor) Add(items []targets.Target) []netip.Addr {
 		m.hosts[t.Addr] = h
 		m.order = append(m.order, t.Addr)
 		added = append(added, t.Addr)
-		// Stagger start times so large lists don't burst all at once
-		delay := time.Duration(m.spawnSeq%40) * m.Interval / 40
-		m.spawnSeq++
-		toSpawn = append(toSpawn, spawn{ctx, t.Addr, delay})
+		// Counted per batch, so a single added host is probed right away
+		toSpawn = append(toSpawn, spawn{ctx, t.Addr, startDelay(len(toSpawn), m.Interval)})
 	}
 	m.mu.Unlock()
 	for _, sp := range toSpawn {
@@ -241,6 +282,13 @@ func (m *Monitor) Add(items []targets.Target) []netip.Addr {
 		go m.worker(sp.ctx, sp.addr, sp.delay)
 	}
 	return added
+}
+
+// startDelay staggers the i-th host of a batch so large lists don't burst
+// all at once. The spread is bounded so that a long interval doesn't delay
+// the first results.
+func startDelay(i int, interval time.Duration) time.Duration {
+	return time.Duration(i%staggerSlots) * min(interval, startSpread) / staggerSlots
 }
 
 func mergeLabel(cur *string, add string) {
@@ -430,21 +478,22 @@ func (m *Monitor) Paused() bool {
 	return m.paused
 }
 
-// waitResume blocks while the monitor is paused. It returns false if ctx
-// was cancelled (monitor stopping or host removed) so the worker exits.
-func (m *Monitor) waitResume(ctx context.Context) bool {
+// waitResume blocks while the monitor is paused and reports whether it had
+// to. ok is false if ctx was cancelled (monitor stopping or host removed) so
+// the worker exits.
+func (m *Monitor) waitResume(ctx context.Context) (blocked, ok bool) {
 	m.pauseMu.Lock()
 	if !m.paused {
 		m.pauseMu.Unlock()
-		return true
+		return false, true
 	}
 	ch := m.resume
 	m.pauseMu.Unlock()
 	select {
 	case <-ch:
-		return true
+		return true, true
 	case <-ctx.Done():
-		return false
+		return true, false
 	}
 }
 
@@ -467,8 +516,19 @@ func (m *Monitor) worker(ctx context.Context, addr netip.Addr, delay time.Durati
 	t := time.NewTicker(m.Interval)
 	defer t.Stop()
 	for {
-		if !m.waitResume(ctx) {
+		blocked, ok := m.waitResume(ctx)
+		if !ok {
 			return
+		}
+		if blocked {
+			// Resume releases every worker at once: stagger them again, and
+			// restart the ticker so a tick left over from the pause doesn't
+			// trigger a second probe straight after the first.
+			if !sleep(ctx, delay) {
+				return
+			}
+			t.Reset(m.Interval)
+			continue // paused again while sleeping?
 		}
 		rtt, err := m.prober.Probe(ctx, addr, m.Timeout)
 		if ctx.Err() != nil {
@@ -544,21 +604,40 @@ func (m *Monitor) record(addr netip.Addr, rtt time.Duration, err error) {
 	m.onChangeLocked(h, from, state, prev, now)
 }
 
+// flapWindows are the time windows that classify flapping.
+type flapWindows struct{ slow, rapid, settleSlow, settleRapid time.Duration }
+
+// flapWindowsLocked returns the windows for the current probing speed. A
+// change needs confirm probes, so slow probing can't produce enough changes
+// inside the fixed minimums; the windows then grow with confirm*Interval.
+// Four changes take at least three such steps: the rapid window allows twice
+// that and the slow window four times.
+func (m *Monitor) flapWindowsLocked() flapWindows {
+	step := time.Duration(m.confirm) * m.Interval
+	return flapWindows{
+		slow:        max(FlapSlowWindow, 12*step),
+		rapid:       max(FlapRapidWindow, 6*step),
+		settleSlow:  max(FlapSettleSlow, 12*step),
+		settleRapid: max(FlapSettleRapid, 6*step),
+	}
+}
+
 // onChangeLocked records one confirmed flip: a plain delta event, or flap
 // bookkeeping (suppression, tier entry/escalation) when changes come fast.
 func (m *Monitor) onChangeLocked(h *host, from, to State, prev time.Duration, now time.Time) {
+	w := m.flapWindowsLocked()
 	// Prune to the slow window, then count both windows.
 	kept := h.changeTimes[:0]
 	for _, t := range h.changeTimes {
-		if t.After(now.Add(-FlapSlowWindow)) {
+		if t.After(now.Add(-w.slow)) {
 			kept = append(kept, t)
 		}
 	}
 	h.changeTimes = append(kept, now)
-	within := func(w time.Duration) int {
+	within := func(d time.Duration) int {
 		n := 0
 		for _, t := range h.changeTimes {
-			if t.After(now.Add(-w)) {
+			if t.After(now.Add(-d)) {
 				n++
 			}
 		}
@@ -570,18 +649,18 @@ func (m *Monitor) onChangeLocked(h *host, from, to State, prev time.Duration, no
 		h.flapChanges++ // suppressed
 	case FlapSlow:
 		h.flapChanges++
-		if within(FlapRapidWindow) >= FlapRapidCount {
+		if within(w.rapid) >= FlapRapidCount {
 			h.Flap = FlapRapid
 			ev.Kind, ev.Tier = EventFlapRapid, FlapRapid
 			m.emitLocked(ev)
 		}
 	default: // FlapNone
 		switch {
-		case within(FlapRapidWindow) >= FlapRapidCount:
+		case within(w.rapid) >= FlapRapidCount:
 			h.Flap, h.flapChanges = FlapRapid, 1
 			ev.Kind, ev.Tier = EventFlapRapid, FlapRapid
 			m.emitLocked(ev)
-		case within(FlapSlowWindow) >= FlapSlowCount:
+		case within(w.slow) >= FlapSlowCount:
 			h.Flap, h.flapChanges = FlapSlow, 1
 			ev.Kind, ev.Tier = EventFlapStart, FlapSlow
 			m.emitLocked(ev)
@@ -598,9 +677,10 @@ func (m *Monitor) checkSettledLocked(h *host, now time.Time) {
 	if h.Flap == FlapNone {
 		return
 	}
-	settle := FlapSettleSlow
+	w := m.flapWindowsLocked()
+	settle := w.settleSlow
 	if h.Flap == FlapRapid {
-		settle = FlapSettleRapid
+		settle = w.settleRapid
 	}
 	if now.Sub(h.Changed) < settle {
 		return
