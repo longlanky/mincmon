@@ -1,8 +1,9 @@
 // Copyright (C) 2026 LongLanky
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Package store reads and writes .ml.txt monitor lists: one "ip,domain"
-// row per host, domain blank if none.
+// Package store reads and writes .ml.txt monitor lists: one "ip,names" row
+// per host, names blank if none, or one row per DNS resolver if the host's
+// names came from several.
 package store
 
 import (
@@ -26,7 +27,8 @@ const Ext = ".ml.txt"
 // field records which DNS resolver produced the entry; it is detected by
 // checking whether the segment after the last comma parses as an IP
 // address (a domain label can never be an IP, so this is unambiguous).
-// Rows with an invalid IP are skipped.
+// Rows with an invalid IP are skipped. Rows with the same IP are one host,
+// each contributing its names with its own resolver.
 func Load(path string) ([]targets.Target, error) {
 	items, _, err := LoadWithStats(path)
 	return items, err
@@ -61,13 +63,13 @@ func LoadWithStats(path string) (items []targets.Target, skipped int, err error)
 		// resolver that produced this entry (domains can't be IPs, so
 		// merged labels like "a.com, b.com" never trigger this).
 		if r, ok := parseTrailingResolver(rest); ok {
-			d := strings.TrimSpace(rest[:strings.LastIndex(rest, ",")])
-			items = append(items, targets.Target{Addr: ip, Domain: d, Resolver: r})
+			names := rest[:strings.LastIndex(rest, ",")]
+			items = append(items, targets.Target{Addr: ip, Labels: targets.ParseLabels(names, r)})
 			continue
 		}
-		items = append(items, targets.Target{Addr: ip, Domain: strings.TrimSpace(rest)})
+		items = append(items, targets.Target{Addr: ip, Labels: targets.ParseLabels(rest, netip.Addr{})})
 	}
-	return items, skipped, sc.Err()
+	return targets.Dedupe(items), skipped, sc.Err()
 }
 
 // parseTrailingResolver reports the IP after the last comma of s, if any.
@@ -84,9 +86,11 @@ func parseTrailingResolver(s string) (netip.Addr, bool) {
 }
 
 // Save writes a monitor list atomically (temp file + rename) and returns
-// the number of rows written. An empty list writes an empty file. Rows
-// with a recorded resolver get an optional third field (ip,domain,resolver);
-// system-resolved rows stay two-field, so old files round-trip unchanged.
+// the number of hosts written. An empty list writes an empty file. Names
+// from a DNS server given by the user get an optional third field
+// (ip,names,resolver); names from the system resolver stay two-field. A host
+// with names from several resolvers gets a row for each: versions before
+// 1.4.0 read those too, as they merge rows with the same IP.
 //
 // Saving over an existing file keeps its permissions and, when the two lists
 // share a host, its "#" comment lines.
@@ -101,14 +105,17 @@ func Save(path string, items []targets.Target) (int, error) {
 		for _, c := range before[t.Addr] {
 			b.WriteString(c + "\n")
 		}
-		b.WriteString(t.Addr.String())
-		b.WriteByte(',')
-		b.WriteString(t.Domain)
-		if t.Resolver.IsValid() {
-			b.WriteByte(',')
-			b.WriteString(t.Resolver.String())
+		groups := t.Labels.ByResolver()
+		if len(groups) == 0 {
+			groups = []targets.Labels{nil} // no names: "ip,"
 		}
-		b.WriteByte('\n')
+		for _, g := range groups {
+			b.WriteString(t.Addr.String() + "," + g.String())
+			if len(g) > 0 && g[0].Resolver.IsValid() {
+				b.WriteString("," + g[0].Resolver.String())
+			}
+			b.WriteByte('\n')
+		}
 	}
 	for _, c := range trailing {
 		b.WriteString(c + "\n")

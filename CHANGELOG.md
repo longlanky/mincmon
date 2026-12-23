@@ -1,5 +1,25 @@
 # ✨ mincmon Changelog
 
+## v1.4.0 — Every name remembers its DNS server 🏷️
+*Minor bump: a host's names are now stored separately, each with the resolver that produced it. Existing `.ml.txt` lists load unchanged.*
+
+> End-user TL;DR: if one IP has both a public and an internal name, `R` now asks the right DNS server for each.
+
+### 🆕 What changed
+
+* 🔄 **Re-resolve (`R`) asks each name's own servers.** A host used to have one resolver for all its names, so mixing system DNS and an internal server on one IP sent every name to the internal one. A name found through several servers is now looked up on all of them, the system resolver included.
+* 📝 **Lists keep every resolver.** A host whose names came from different servers is saved as one row per server (`10.0.0.1,a.com` and `10.0.0.1,b.corp,10.0.0.53`). Other hosts keep their single row. Older versions can read these files, but keep only one resolver per host.
+* 🔎 **PTR names (`n`) record who gave them.** A name looked up through `9.9.9.9` used to be shown as `via system DNS`.
+* 🖥️ **The detail line shows the resolver of each name:** `a.com via system DNS, b.corp via 10.0.0.53`.
+
+### 🐛 Fixes
+
+* 👯 **No more repeated names** like `a.com, a.com, b.com` when lists that share a host are combined.
+* 🔤 **Names ignore case and a trailing dot,** so `Example.com` and `example.com` are one name and `r` finds either.
+* 🎲 **The recorded resolver is predictable.** When several servers returned the same address, the fastest one was recorded; now it's the one you listed first.
+* 📌 **The resolver you enter in `R` no longer changes existing names.** It applies to that run and to the hosts it adds.
+* 🔢 **`Loaded N host(s)` counts hosts,** not rows.
+
 ## v1.3.1 — Safer selection, honest errors & narrow terminals 🛠️
 *Patch release: bug fixes only. `.ml.txt` lists, flags and keys stay compatible.*
 

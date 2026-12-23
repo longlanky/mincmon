@@ -7,7 +7,7 @@
 Give it IP addresses, subnets, or domain names. mincmon pings every host continuously and shows a live table of status, latency, packet loss, and a recent-latency history graph per host. It ships as one static binary with no runtime dependencies, for Linux, Windows, and macOS.
 
 ```
-mincmon v1.3.1   view: all   probe: ICMP socket   interval 2s   timeout 1s   confirm 3   2026-12-23 15:09:22
+mincmon v1.4.0   view: all   probe: ICMP socket   interval 2s   timeout 1s   confirm 3   2026-12-23 15:09:22
 
   STATUS       IP ADDRESS            DOMAIN                LATENCY   LOSS     UP   DOWN  HISTORY
 ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -95,7 +95,7 @@ Run with no arguments to be asked interactively. Type the targets, or `load` to 
 
 ```
 $ mincmon
-mincmon v1.3.1  (probe: ICMP socket)
+mincmon v1.4.0  (probe: ICMP socket)
 
 Input IP addresses, subnets, and/or domains to monitor, or enter 'load' to load an existing save:
 > 192.0.2.10, 10.0.0.0/24, example.com
@@ -176,13 +176,13 @@ Removal is not a delta, and neither is the silent baseline of a host added mid-s
 | `PgUp` `PgDn` / `Space` | Page through the list. |
 | `Home` `End` / `g` `G` | Jump to the first or last row. |
 | `a` | Add targets (same prompts as at startup). |
-| `r` | Remove hosts by IP, range, subnet, or domain label. Leave blank to remove the selected host. |
+| `r` | Remove hosts by IP, range, subnet, or domain label (in any case). Leave blank to remove the selected host. |
 | `d` / `Delete` | Remove the selected host immediately. Does nothing if no host is selected. |
 | `s` | Save the current hosts to a `.ml.txt` file. |
 | `S` | Save the delta report (state-change log) as a plain-text file. |
 | `l` | Load a `.ml.txt` file from the current directory, or by path. |
 | `R` | Re-resolve domains: pick one/some/blank=all; resolver blank uses each domain's original resolver (saved provenance), `system`, or explicit IP(s). New addresses are added automatically. |
-| `n` | Look up the selected host's hostname via reverse DNS (PTR) — blank resolver uses system DNS, or enter resolver IP(s); prompts `y/N` before replacing a different existing hostname. |
+| `n` | Look up the selected host's hostname via reverse DNS (PTR) — blank resolver uses system DNS, or enter resolver IP(s); prompts `y/N` before replacing a different existing hostname. The name remembers which resolver gave it. |
 | `c` | Set how many consecutive probes confirm a state change (1–10; in-progress counters reset). |
 | `p` | Pause / resume probing (an in-flight probe finishes; `⏸ PAUSED` shows in the title bar). |
 | `o` / `O` | Cycle the sort column (added, IP, domain, state, latency, loss) / reverse it (table views). |
@@ -202,24 +202,30 @@ The selection follows its host as rows are re-sorted. If the host leaves the vie
 - **UP / DOWN:** total successful and failed probes since the host was added.
 - **HISTORY:** recent round-trip times, newest on the right, scaled to each host's own peak. `×` marks a lost probe.
 
-The line under the table shows the selected host's state and when that state began, plus the last probe error if there was one other than a plain timeout. It also shows the host's RTT min/avg/max and jitter (the average change from one reply to the next) over the last 60 probes, and the total number of probes sent.
+The line under the table shows the selected host's names, the resolver each came from (`via`), its state and when that state began, plus the last probe error if there was one other than a plain timeout. It also shows the host's RTT min/avg/max and jitter (the average change from one reply to the next) over the last 60 probes, and the total number of probes sent.
 
 ## Monitor list files
 
-Saved lists are plain text with the `.ml.txt` extension. Each line holds one host: the IP, a comma, and an optional domain label. An optional third field records the DNS resolver that produced the entry.
+Saved lists are plain text with the `.ml.txt` extension. Each line holds one host: the IP, a comma, and an optional domain label. An optional third field records the DNS resolver that produced the names.
 
 ```
 192.0.2.10,web.example.com
-192.0.2.10,web.example.com,10.0.0.53
+192.0.2.11,db.corp.example,10.0.0.53
 192.0.2.12,
 2001:db8::10,web.example.com, www.example.com
+192.0.2.13,app.example.com
+192.0.2.13,app.corp.example,10.0.0.53
 ```
 
 Lines are split on the **first** comma only. If one IP was resolved from several domains, its label lists them all (`web.example.com, www.example.com`). A segment after the **last** comma that parses as an IP address is the resolver (domain names can never be IPs, so merged labels are never mistaken for one). Lines with an invalid IP are skipped, and so are comment lines starting with `#`.
 
 Saving over an existing file keeps its permissions. It also keeps its comments, each above the host it preceded, unless the two lists have no host in common.
 
-The resolver field is provenance: re-resolving a domain (`R`, blank resolver) queries the server that originally produced it — or the system resolver when omitted. Lists saved by older versions (two fields only) load unchanged.
+Rows with the same IP are one host. mincmon writes several rows for a host only if its names came from different resolvers, one row per resolver, like `192.0.2.13` above.
+
+The resolver field is provenance: re-resolving a domain (`R`, blank resolver) queries every server that produced that name, or the system resolver when the field is omitted. A name keeps the resolver it was first seen with; the resolver you enter in `R` applies to that run and to the hosts it adds.
+
+Lists saved by any older version load unchanged. Older versions can also read lists saved by this one, but they keep only one resolver per host.
 
 One thing lists do *not* record is which subnet or range a host came from, so hosts loaded from a list appear flat (ungrouped) in the deltas view rather than under a subnet cluster.
 

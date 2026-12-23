@@ -27,15 +27,15 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(items) != 5 ||
-		items[1].Domain != "a.com, b.com" || items[2].Domain != "" ||
-		items[3].Domain != "corp.example.com" || !items[3].Resolver.IsValid() ||
-		items[4].Domain != "a.com, b.com" {
+		items[1].Labels.String() != "a.com, b.com" || len(items[2].Labels) != 0 ||
+		items[3].Labels.String() != "corp.example.com" || items[4].Labels.String() != "a.com, b.com" {
 		t.Fatalf("Load = %+v", items)
 	}
-	if items[3].Resolver.String() != "10.0.0.53" || items[4].Resolver.String() != "10.0.0.53" {
-		t.Fatalf("resolver provenance = %v / %v", items[3].Resolver, items[4].Resolver)
+	res := netip.MustParseAddr("10.0.0.53")
+	if items[3].Labels[0].Resolver != res || items[4].Labels[0].Resolver != res || items[4].Labels[1].Resolver != res {
+		t.Fatalf("resolver provenance = %+v / %+v", items[3], items[4])
 	}
-	if items[0].Resolver.IsValid() || items[1].Resolver.IsValid() {
+	if items[0].Labels[0].Resolver.IsValid() || items[1].Labels[1].Resolver.IsValid() {
 		t.Fatalf("system-resolved rows must keep zero resolver: %+v %+v", items[0], items[1])
 	}
 	dst := filepath.Join(dir, "out"+Ext)
@@ -101,5 +101,42 @@ func TestSaveOverExisting(t *testing.T) {
 		if err != nil || fi.Mode().Perm() != 0o600 {
 			t.Errorf("mode after save = %v, %v, want 0600", fi.Mode().Perm(), err)
 		}
+	}
+}
+
+// Names of one host that came from different resolvers get a row each, and
+// load back as one host.
+func TestSeveralResolvers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "x"+Ext)
+	r1, r2 := netip.MustParseAddr("10.0.0.53"), netip.MustParseAddr("10.0.1.53")
+	labels := targets.Labels{{Name: "a.com"}, {Name: "b.corp", Resolver: r1}, {Name: "c.com"}, {Name: "d.corp", Resolver: r2}}
+	items := []targets.Target{{Addr: netip.MustParseAddr("10.0.0.1"), Labels: labels}, {Addr: netip.MustParseAddr("10.0.0.2")}}
+	n, err := Save(path, items)
+	if err != nil || n != 2 {
+		t.Fatalf("Save = %d, %v, want 2 hosts", n, err)
+	}
+	want := "10.0.0.1,a.com, c.com\n10.0.0.1,b.corp,10.0.0.53\n10.0.0.1,d.corp,10.0.1.53\n10.0.0.2,\n"
+	if got, _ := os.ReadFile(path); string(got) != want {
+		t.Fatalf("Save wrote %q, want %q", got, want)
+	}
+	back, err := Load(path)
+	if err != nil || len(back) != 2 || len(back[0].Labels) != 4 {
+		t.Fatalf("Load = %+v, %v", back, err)
+	}
+	for _, l := range back[0].Labels {
+		if !targets.Labels(labels).Has(l.Name) {
+			t.Errorf("unexpected label %+v", l)
+		}
+		for _, w := range labels {
+			if w.Name == l.Name && w.Resolver != l.Resolver {
+				t.Errorf("%s came back with resolver %v, want %v", l.Name, l.Resolver, w.Resolver)
+			}
+		}
+	}
+	if _, err := Save(path, back); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != want {
+		t.Errorf("second save wrote %q, want %q", got, want)
 	}
 }

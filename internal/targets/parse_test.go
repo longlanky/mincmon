@@ -197,10 +197,11 @@ func TestExpandIncludeBase(t *testing.T) {
 func TestDedupe(t *testing.T) {
 	a, b := netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2.2.2.2")
 	r1, r2 := netip.MustParseAddr("10.0.0.53"), netip.MustParseAddr("10.0.1.53")
-	got := Dedupe([]Target{{Addr: a, Domain: "a.com", Resolver: r1}, {Addr: a, Domain: "b.com"},
-		{Addr: b, Domain: ""}, {Addr: b, Domain: "c.com"}, {Addr: a, Domain: "a.com", Resolver: r2},
+	got := Dedupe([]Target{{Addr: a, Labels: Labels{{"a.com", r1}}}, {Addr: a, Labels: Labels{{Name: "b.com"}}},
+		{Addr: b}, {Addr: b, Labels: Labels{{Name: "c.com"}}}, {Addr: a, Labels: Labels{{"a.com", r2}, {"d.com", r2}}},
 		{Addr: b, Origin: "10.0.0.0/24"}, {Addr: b, Origin: "10.0.0.0/25"}})
-	want := []Target{{Addr: a, Domain: "a.com, b.com", Resolver: r1}, {Addr: b, Domain: "c.com", Origin: "10.0.0.0/24"}}
+	want := []Target{{Addr: a, Labels: Labels{{"a.com", r1}, {Name: "b.com"}, {"d.com", r2}}},
+		{Addr: b, Labels: Labels{{Name: "c.com"}}, Origin: "10.0.0.0/24"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Dedupe = %v, want %v", got, want)
 	}

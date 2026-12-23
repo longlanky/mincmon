@@ -149,13 +149,11 @@ func ResolveEntries(entries []targets.Entry, p Prompter, opt DNSOptions, sess *S
 		}
 	}
 	for _, d := range domains {
-		results := resolve.DomainDetailed(d, resolvers, wantA, wantAAAA)
-		if len(results) == 0 {
+		ts := lookup(d, resolvers, wantA, wantAAAA)
+		if len(ts) == 0 {
 			p.Notify(fmt.Sprintf("! No records resolved for %s.", d))
 		}
-		for _, r := range results {
-			out = append(out, targets.Target{Addr: r.Addr, Domain: d, Resolver: r.Resolver})
-		}
+		out = append(out, ts...)
 	}
 	return out, nil
 }
@@ -455,8 +453,8 @@ func RemoveHost(m *monitor.Monitor, addr netip.Addr) string {
 	if len(m.Remove([]netip.Addr{addr})) == 0 {
 		return fmt.Sprintf("Host %s is no longer monitored.", addr)
 	}
-	if t.Domain != "" {
-		return fmt.Sprintf("Removed %s (%s).", addr, t.Domain)
+	if len(t.Labels) > 0 {
+		return fmt.Sprintf("Removed %s (%s).", addr, t.Labels)
 	}
 	return fmt.Sprintf("Removed %s.", addr)
 }
@@ -484,7 +482,7 @@ func RemoveMatching(m *monitor.Monitor, raw string) string {
 		for _, t := range current {
 			switch {
 			case e.Kind == targets.Domain:
-				if t.Domain != "" && targets.HasLabel(t.Domain, e.Name) {
+				if t.Labels.Has(e.Name) {
 					drop = append(drop, t.Addr)
 				}
 			case e.Single:
@@ -604,18 +602,14 @@ func Load(m *monitor.Monitor, p Prompter) string {
 // each domain's original resolver (recorded provenance), "system" forces
 // the system resolver, or an explicit IP list overrides for this run.
 func Reresolve(m *monitor.Monitor, p Prompter, opt DNSOptions) string {
-	// label -> set of resolvers that produced it (empty set = system).
+	// name -> every resolver that produced it (the zero address = system).
 	provenance := map[string]map[netip.Addr]bool{}
 	for _, t := range m.Targets() {
-		for _, l := range strings.Split(t.Domain, ",") {
-			if l = strings.TrimSpace(l); l != "" {
-				if provenance[l] == nil {
-					provenance[l] = map[netip.Addr]bool{}
-				}
-				if t.Resolver.IsValid() {
-					provenance[l][t.Resolver] = true
-				}
+		for _, l := range t.Labels {
+			if provenance[l.Name] == nil {
+				provenance[l.Name] = map[netip.Addr]bool{}
 			}
+			provenance[l.Name][l.Resolver] = true
 		}
 	}
 	if len(provenance) == 0 {
@@ -695,15 +689,13 @@ func Reresolve(m *monitor.Monitor, p Prompter, opt DNSOptions) string {
 			}
 			sort.Slice(resolvers, func(i, j int) bool { return resolvers[i].Less(resolvers[j]) })
 		}
-		results := resolve.DomainDetailed(d, resolvers, wantA, wantAAAA)
-		if len(results) == 0 {
+		found := lookup(d, resolvers, wantA, wantAAAA)
+		if len(found) == 0 {
 			p.Notify(fmt.Sprintf("! No records resolved for %s.", d))
 			continue
 		}
 		changed++
-		for _, r := range results {
-			ts = append(ts, targets.Target{Addr: r.Addr, Domain: d, Resolver: r.Resolver})
-		}
+		ts = append(ts, found...)
 	}
 	added, capped := addCapped(m, targets.Dedupe(ts))
 	if capped != "" {
@@ -713,11 +705,25 @@ func Reresolve(m *monitor.Monitor, p Prompter, opt DNSOptions) string {
 		changed, len(selected), len(added))
 }
 
-var ptrLookup = resolve.PTR
+// Seams for tests.
+var (
+	domainLookup = resolve.DomainDetailed
+	ptrLookup    = resolve.PTR
+)
 
-// ResolvePTR looks up reverse DNS (PTR) hostnames for selected and sets
-// its domain label. If the host already has a different domain label, the
-// user is asked to confirm replacing it.
+// lookup resolves domain to targets labelled with it and with the resolver
+// that returned each address.
+func lookup(domain string, resolvers []netip.Addr, wantA, wantAAAA bool) []targets.Target {
+	var ts []targets.Target
+	for _, r := range domainLookup(domain, resolvers, wantA, wantAAAA) {
+		ts = append(ts, targets.Target{Addr: r.Addr, Labels: targets.Labels{{Name: domain, Resolver: r.Resolver}}})
+	}
+	return ts
+}
+
+// ResolvePTR looks up reverse DNS (PTR) hostnames for selected and labels it
+// with them. If the host already has different names, the user is asked to
+// confirm replacing them.
 func ResolvePTR(m *monitor.Monitor, p Prompter, opt DNSOptions, selected netip.Addr) string {
 	if !selected.IsValid() {
 		return "No host selected."
@@ -740,33 +746,36 @@ func ResolvePTR(m *monitor.Monitor, p Prompter, opt DNSOptions, selected netip.A
 	if len(names) == 0 {
 		return fmt.Sprintf("No PTR record found for %s.", selected)
 	}
-	hostname := strings.Join(names, ", ")
+	var found targets.Labels
+	for _, n := range names {
+		found = found.Merge(targets.Labels{{Name: n.Name, Resolver: n.Resolver}})
+	}
 
 	cur, ok := m.Target(selected)
 	if !ok {
 		return fmt.Sprintf("Host %s is no longer monitored.", selected)
 	}
-	if cur.Domain == "" {
-		if !m.SetDomain(selected, hostname) {
+	if len(cur.Labels) == 0 {
+		if !m.SetLabels(selected, found) {
 			return fmt.Sprintf("Host %s is no longer monitored.", selected)
 		}
-		return fmt.Sprintf("Set hostname for %s to %s", selected, hostname)
+		return fmt.Sprintf("Set hostname for %s to %s", selected, found)
 	}
-	if strings.EqualFold(strings.TrimSpace(cur.Domain), hostname) {
-		return fmt.Sprintf("Hostname for %s is already %s.", selected, cur.Domain)
+	if len(cur.Labels) == len(found) && len(cur.Labels.Merge(found)) == len(found) {
+		return fmt.Sprintf("Hostname for %s is already %s.", selected, cur.Labels)
 	}
 	ans, err := p.Prompt(fmt.Sprintf("%s currently has hostname %q; replace with %q? (y/N): ",
-		selected, cur.Domain, hostname))
+		selected, cur.Labels.String(), found.String()))
 	if err != nil {
-		return fmt.Sprintf("Hostname for %s left unchanged (%s).", selected, cur.Domain)
+		return fmt.Sprintf("Hostname for %s left unchanged (%s).", selected, cur.Labels)
 	}
 	switch strings.ToLower(strings.TrimSpace(ans)) {
 	case "y", "yes":
-		if !m.SetDomain(selected, hostname) {
+		if !m.SetLabels(selected, found) {
 			return fmt.Sprintf("Host %s is no longer monitored.", selected)
 		}
-		return fmt.Sprintf("Updated hostname for %s: %s -> %s", selected, cur.Domain, hostname)
+		return fmt.Sprintf("Updated hostname for %s: %s -> %s", selected, cur.Labels, found)
 	default:
-		return fmt.Sprintf("Hostname for %s left unchanged (%s).", selected, cur.Domain)
+		return fmt.Sprintf("Hostname for %s left unchanged (%s).", selected, cur.Labels)
 	}
 }

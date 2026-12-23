@@ -22,7 +22,7 @@ import (
 )
 
 // Version is shown in the title bar.
-const Version = "1.3.1"
+const Version = "1.4.0"
 
 var (
 	stTitle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("14"))
@@ -525,7 +525,7 @@ func (m *Model) refilter() {
 // domain or state.
 func hostMatches(s monitor.Status, f string) bool {
 	return f == "" || strings.Contains(s.Addr.String(), f) ||
-		strings.Contains(strings.ToLower(s.Domain), f) ||
+		strings.Contains(strings.ToLower(s.Labels.String()), f) ||
 		strings.Contains(strings.ToLower(s.State.String()), f)
 }
 
@@ -701,10 +701,11 @@ func (m *Model) lessFunc() func(a, b monitor.Status) bool {
 		return func(a, b monitor.Status) bool { return a.Addr.Less(b.Addr) }
 	case sortDomain:
 		return func(a, b monitor.Status) bool {
-			if (a.Domain == "") != (b.Domain == "") {
-				return b.Domain == ""
+			an, bn := a.Labels.String(), b.Labels.String()
+			if (an == "") != (bn == "") {
+				return bn == ""
 			}
-			return a.Domain < b.Domain
+			return an < bn
 		}
 	case sortState:
 		rank := map[monitor.State]int{monitor.Down: 0, monitor.Pending: 1, monitor.Up: 2}
@@ -859,7 +860,7 @@ func (m Model) layout() cols {
 	}
 	for _, s := range m.all {
 		ipW = max(ipW, len(s.Addr.String()))
-		domW = max(domW, ansi.StringWidth(s.Domain))
+		domW = max(domW, ansi.StringWidth(s.Labels.String()))
 	}
 	ipW, domW = min(ipW, 39), min(domW, 28)
 	// gutter 2 + status + latency 10 + loss 6 + up 7 + down 7 + spaces
@@ -916,8 +917,8 @@ func (m Model) hostRow(s monitor.Status, selected bool, c cols) string {
 	if s.State == monitor.Up {
 		lat = fmtLatency(s.Latency)
 	}
-	dom := pad(s.Domain, c.dom)
-	if s.Domain != "" {
+	dom := pad(s.Labels.String(), c.dom)
+	if len(s.Labels) > 0 {
 		dom = stDomain.Render(dom)
 	}
 	line := gutter + st.Render(pad(m.statusText(s, c.status), c.status)) + " " + ip + " " + dom + " " +
@@ -1188,13 +1189,15 @@ func (m Model) detailLine() string {
 func (m Model) detailFor(s monitor.Status) string {
 	st, _ := stateStyle(s.State)
 	d := stSel.Render(s.Addr.String())
-	if s.Domain != "" {
-		d += " " + stDomain.Render(s.Domain)
-		if s.Resolver.IsValid() {
-			d += stDim.Render(" via " + s.Resolver.String())
-		} else {
-			d += stDim.Render(" via system DNS")
+	for i, g := range s.Labels.ByResolver() {
+		if i > 0 {
+			d += stDim.Render(",")
 		}
+		via := "system DNS"
+		if r := g[0].Resolver; r.IsValid() {
+			via = r.String()
+		}
+		d += " " + stDomain.Render(g.String()) + stDim.Render(" via "+via)
 	}
 	d += " " + st.Render(s.State.String()) + stDim.Render(fmt.Sprintf(" for %s (since %s)",
 		time.Since(s.Changed).Truncate(time.Second), s.Changed.Format("15:04:05")))

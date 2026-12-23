@@ -19,6 +19,8 @@ import (
 
 const timeout = 3 * time.Second
 
+var port uint16 = 53 // replaced by tests
+
 // maxCNAMEChase is how many CNAME hops to follow when a server returns
 // only a CNAME without glue records.
 const maxCNAMEChase = 8
@@ -43,121 +45,120 @@ type Result struct {
 }
 
 // DomainDetailed is like Domain but also reports, for each address, which
-// resolver returned it. When several resolvers return the same address,
-// the first one wins.
+// resolver returned it. In resolvers a zero address is the system resolver,
+// and so is an empty list. When several resolvers return the same address,
+// the one listed first wins.
 func DomainDetailed(domain string, resolvers []netip.Addr, wantA, wantAAAA bool) []Result {
-	set := map[netip.Addr]netip.Addr{} // addr -> resolver (first wins)
-	var mu sync.Mutex
-	add := func(a netip.Addr, r netip.Addr) {
-		mu.Lock()
-		if _, ok := set[a]; !ok {
-			set[a] = r
-		}
-		mu.Unlock()
+	type lookup struct {
+		resolver netip.Addr
+		qtype    uint16
+		addrs    []netip.Addr
 	}
-	if len(resolvers) > 0 {
-		var qtypes []uint16
+	var lookups []lookup
+	for _, r := range orSystem(resolvers) {
 		if wantA {
-			qtypes = append(qtypes, dns.TypeA)
+			lookups = append(lookups, lookup{resolver: r, qtype: dns.TypeA})
 		}
 		if wantAAAA {
-			qtypes = append(qtypes, dns.TypeAAAA)
+			lookups = append(lookups, lookup{resolver: r, qtype: dns.TypeAAAA})
 		}
-		var wg sync.WaitGroup
-		for _, qt := range qtypes {
-			for _, r := range resolvers {
-				wg.Add(1)
-				go func(qt uint16, r netip.Addr) {
-					defer wg.Done()
-					for _, a := range query(domain, r, qt) {
-						add(a, r)
-					}
-				}(qt, r)
+	}
+	var wg sync.WaitGroup
+	for i := range lookups {
+		wg.Go(func() {
+			l := &lookups[i]
+			if l.resolver.IsValid() {
+				l.addrs = query(domain, l.resolver, l.qtype)
+			} else {
+				l.addrs = querySystem(domain, l.qtype)
+			}
+		})
+	}
+	wg.Wait()
+	seen := map[netip.Addr]bool{}
+	out := []Result{}
+	for _, l := range lookups {
+		for _, a := range l.addrs {
+			if !seen[a] {
+				seen[a] = true
+				out = append(out, Result{Addr: a, Resolver: l.resolver})
 			}
 		}
-		wg.Wait()
-	} else {
-		var nets []string
-		if wantA {
-			nets = append(nets, "ip4")
-		}
-		if wantAAAA {
-			nets = append(nets, "ip6")
-		}
-		var wg sync.WaitGroup
-		for _, n := range nets {
-			wg.Add(1)
-			go func(n string) {
-				defer wg.Done()
-				ctx, cancel := context.WithTimeout(context.Background(), timeout)
-				defer cancel()
-				addrs, _ := net.DefaultResolver.LookupNetIP(ctx, n, domain)
-				for _, a := range addrs {
-					add(a.Unmap(), netip.Addr{})
-				}
-			}(n)
-		}
-		wg.Wait()
-	}
-	out := make([]Result, 0, len(set))
-	for a := range set {
-		out = append(out, Result{Addr: a, Resolver: set[a]})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Addr.Less(out[j].Addr) })
 	return out
 }
 
+// orSystem makes the default explicit: no resolvers means the system one,
+// which is the zero address.
+func orSystem(resolvers []netip.Addr) []netip.Addr {
+	if len(resolvers) == 0 {
+		return []netip.Addr{{}}
+	}
+	return resolvers
+}
+
+func querySystem(domain string, qtype uint16) []netip.Addr {
+	network := "ip4"
+	if qtype == dns.TypeAAAA {
+		network = "ip6"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	addrs, _ := net.DefaultResolver.LookupNetIP(ctx, network, domain)
+	for i, a := range addrs {
+		addrs[i] = a.Unmap()
+	}
+	return addrs
+}
+
+// Hostname is one reverse-DNS name plus the resolver that produced it (zero
+// = system resolver).
+type Hostname struct {
+	Name     string
+	Resolver netip.Addr
+}
+
 // PTR looks up reverse DNS (PTR) hostnames for addr with trailing dots
-// stripped. With resolvers, each server is queried directly (chasing CNAMEs
-// for RFC 2317 delegations); otherwise the system resolver is used.
-func PTR(addr netip.Addr, resolvers []netip.Addr) []string {
+// stripped, sorted by name. Servers are queried directly (chasing CNAMEs for
+// RFC 2317 delegations); as in DomainDetailed, no resolvers means the system
+// resolver and the one listed first wins.
+func PTR(addr netip.Addr, resolvers []netip.Addr) []Hostname {
 	clean := addr.Unmap().WithZone("")
 	if !clean.IsValid() {
 		return nil
 	}
-	seen := map[string]string{} // lowercase -> first-seen spelling
-	var mu sync.Mutex
-	add := func(name string) {
-		name = strings.TrimRight(strings.TrimSpace(name), ".")
-		if name == "" {
-			return
-		}
-		key := strings.ToLower(name)
-		mu.Lock()
-		if _, ok := seen[key]; !ok {
-			seen[key] = name
-		}
-		mu.Unlock()
+	arpa, err := dns.ReverseAddr(clean.String())
+	if err != nil {
+		return nil
 	}
-	if len(resolvers) > 0 {
-		arpa, err := dns.ReverseAddr(clean.String())
-		if err != nil {
-			return nil
-		}
-		var wg sync.WaitGroup
-		for _, r := range resolvers {
-			wg.Add(1)
-			go func(r netip.Addr) {
-				defer wg.Done()
-				for _, name := range queryPTR(arpa, r) {
-					add(name)
-				}
-			}(r)
-		}
-		wg.Wait()
-	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		names, _ := net.DefaultResolver.LookupAddr(ctx, clean.String())
-		for _, name := range names {
-			add(name)
+	resolvers = orSystem(resolvers)
+	names := make([][]string, len(resolvers))
+	var wg sync.WaitGroup
+	for i, r := range resolvers {
+		wg.Go(func() {
+			if r.IsValid() {
+				names[i] = queryPTR(arpa, r)
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			names[i], _ = net.DefaultResolver.LookupAddr(ctx, clean.String())
+		})
+	}
+	wg.Wait()
+	seen := map[string]bool{}
+	var out []Hostname
+	for i, r := range resolvers {
+		for _, name := range names[i] {
+			name = strings.TrimRight(strings.TrimSpace(name), ".")
+			if key := strings.ToLower(name); name != "" && !seen[key] {
+				seen[key] = true
+				out = append(out, Hostname{Name: name, Resolver: r})
+			}
 		}
 	}
-	out := make([]string, 0, len(seen))
-	for _, name := range seen {
-		out = append(out, name)
-	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
@@ -198,7 +199,7 @@ func queryPTR(arpa string, server netip.Addr) []string {
 }
 
 func exchange(fqdn string, server netip.Addr, qtype uint16, collect func(dns.RR) bool) {
-	addr := netip.AddrPortFrom(server.WithZone(""), 53).String()
+	addr := netip.AddrPortFrom(server.WithZone(""), port).String()
 	exchangeAddr(fqdn, addr, qtype, collect)
 }
 

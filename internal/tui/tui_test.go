@@ -367,3 +367,14 @@ func TestTypeAhead(t *testing.T) {
 		t.Errorf("type-ahead %q survived its flow", m.ahead)
 	}
 }
+
+func TestDetailNamesResolvers(t *testing.T) {
+	r := netip.MustParseAddr("10.0.0.53")
+	s := monitor.Status{Addr: netip.MustParseAddr("192.0.2.1"), State: monitor.Up,
+		Labels: targets.Labels{{Name: "a.com"}, {Name: "b.corp", Resolver: r}, {Name: "c.com"}}}
+	m := newModel(t, fake{}, time.Hour)
+	want := "192.0.2.1 a.com, c.com via system DNS, b.corp via 10.0.0.53 UP for"
+	if d := ansi.Strip(m.detailFor(s)); !strings.HasPrefix(d, want) {
+		t.Errorf("detail = %q, want prefix %q", d, want)
+	}
+}

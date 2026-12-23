@@ -111,7 +111,7 @@ type Event struct {
 	Seq    uint64
 	Time   time.Time
 	Addr   netip.Addr
-	Domain string
+	Domain string // the host's names at the time
 	Origin string
 	Kind   EventKind
 	From   State // state before the change (settled events: From == To)
@@ -126,17 +126,16 @@ type Event struct {
 
 // Status is a point-in-time copy of one host's state.
 type Status struct {
-	Addr     netip.Addr
-	Domain   string
-	Resolver netip.Addr // DNS resolver that produced this entry (zero = system)
-	Origin   string     // subnet/range the host was expanded from ("" = none)
-	State    State
-	Latency  time.Duration // last successful RTT (valid when State == Up)
-	OK       int
-	Fail     int
-	Changed  time.Time       // when the confirmed State last changed
-	Err      string          // last non-timeout probe error, if any
-	History  []time.Duration // oldest first; <0 marks a lost probe
+	Addr    netip.Addr
+	Labels  targets.Labels // names, with the DNS resolver that produced each
+	Origin  string         // subnet/range the host was expanded from ("" = none)
+	State   State
+	Latency time.Duration // last successful RTT (valid when State == Up)
+	OK      int
+	Fail    int
+	Changed time.Time       // when the confirmed State last changed
+	Err     string          // last non-timeout probe error, if any
+	History []time.Duration // oldest first; <0 marks a lost probe
 
 	// CandState/CandCount report an in-progress, not yet confirmed
 	// change: CandCount of the required consecutive probes for
@@ -259,17 +258,14 @@ func (m *Monitor) Add(items []targets.Target) []netip.Addr {
 	var added []netip.Addr
 	for _, t := range items {
 		if h, ok := m.hosts[t.Addr]; ok {
-			mergeLabel(&h.Domain, t.Domain)
-			if !h.Resolver.IsValid() {
-				h.Resolver = t.Resolver
-			}
+			h.Labels = h.Labels.Merge(t.Labels)
 			if h.Origin == "" {
 				h.Origin = t.Origin
 			}
 			continue
 		}
 		ctx, cancel := context.WithCancel(m.ctx)
-		h := &host{Status: Status{Addr: t.Addr, Domain: t.Domain, Resolver: t.Resolver, Origin: t.Origin, Changed: time.Now()}, cancel: cancel}
+		h := &host{Status: Status{Addr: t.Addr, Labels: t.Labels, Origin: t.Origin, Changed: time.Now()}, cancel: cancel}
 		m.hosts[t.Addr] = h
 		m.order = append(m.order, t.Addr)
 		added = append(added, t.Addr)
@@ -289,40 +285,6 @@ func (m *Monitor) Add(items []targets.Target) []netip.Addr {
 // the first results.
 func startDelay(i int, interval time.Duration) time.Duration {
 	return time.Duration(i%staggerSlots) * min(interval, startSpread) / staggerSlots
-}
-
-func mergeLabel(cur *string, add string) {
-	if add == "" || add == *cur {
-		return
-	}
-	if *cur == "" {
-		*cur = add
-		return
-	}
-	// add may itself be merged; merge piece-wise to avoid duplicates
-	// and to tolerate both ", " and "," separators.
-	for _, part := range splitLabels(add) {
-		found := false
-		for _, existing := range splitLabels(*cur) {
-			if existing == part {
-				found = true
-				break
-			}
-		}
-		if !found {
-			*cur = *cur + ", " + part
-		}
-	}
-}
-
-func splitLabels(label string) []string {
-	var out []string
-	for _, p := range strings.Split(label, ",") {
-		if q := strings.TrimSpace(p); q != "" {
-			out = append(out, q)
-		}
-	}
-	return out
 }
 
 // Remove stops monitoring the given addresses and returns those removed.
@@ -364,14 +326,14 @@ func (m *Monitor) Snapshot() []Status {
 	return out
 }
 
-// Targets returns the monitored addresses, labels and resolver
-// provenance, for saving and re-resolving.
+// Targets returns the monitored addresses and labels, for saving and
+// re-resolving.
 func (m *Monitor) Targets() []targets.Target {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]targets.Target, 0, len(m.order))
 	for _, a := range m.order {
-		out = append(out, targets.Target{Addr: a, Domain: m.hosts[a].Domain, Resolver: m.hosts[a].Resolver, Origin: m.hosts[a].Origin})
+		out = append(out, targets.Target{Addr: a, Labels: m.hosts[a].Labels, Origin: m.hosts[a].Origin})
 	}
 	return out
 }
@@ -384,20 +346,19 @@ func (m *Monitor) Target(addr netip.Addr) (targets.Target, bool) {
 	if !ok {
 		return targets.Target{}, false
 	}
-	return targets.Target{Addr: h.Addr, Domain: h.Domain, Resolver: h.Resolver, Origin: h.Origin}, true
+	return targets.Target{Addr: h.Addr, Labels: h.Labels, Origin: h.Origin}, true
 }
 
-// SetDomain replaces the domain label for addr (if still monitored) and
-// reports whether the host was found. Existing resolver provenance,
-// state, and history are preserved.
-func (m *Monitor) SetDomain(addr netip.Addr, domain string) bool {
+// SetLabels replaces the names of addr (if still monitored) and reports
+// whether the host was found. State and history are preserved.
+func (m *Monitor) SetLabels(addr netip.Addr, labels targets.Labels) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	h, ok := m.hosts[addr]
 	if !ok {
 		return false
 	}
-	h.Domain = domain
+	h.Labels = labels
 	return true
 }
 
@@ -643,7 +604,7 @@ func (m *Monitor) onChangeLocked(h *host, from, to State, prev time.Duration, no
 		}
 		return n
 	}
-	ev := Event{Time: now, Addr: h.Addr, Domain: h.Domain, Origin: h.Origin, From: from, To: to, PrevDuration: prev}
+	ev := Event{Time: now, Addr: h.Addr, Domain: h.Labels.String(), Origin: h.Origin, From: from, To: to, PrevDuration: prev}
 	switch h.Flap {
 	case FlapRapid:
 		h.flapChanges++ // suppressed
@@ -685,7 +646,7 @@ func (m *Monitor) checkSettledLocked(h *host, now time.Time) {
 	if now.Sub(h.Changed) < settle {
 		return
 	}
-	ev := Event{Time: now, Addr: h.Addr, Domain: h.Domain, Origin: h.Origin,
+	ev := Event{Time: now, Addr: h.Addr, Domain: h.Labels.String(), Origin: h.Origin,
 		Kind: EventFlapSettled, From: h.State, To: h.State, Tier: h.Flap, Changes: h.flapChanges}
 	h.Flap, h.flapChanges = FlapNone, 0
 	h.changeTimes = nil // settled: flap history starts over

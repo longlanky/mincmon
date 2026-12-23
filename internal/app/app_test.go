@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"mincmon/internal/monitor"
+	"mincmon/internal/resolve"
 	"mincmon/internal/targets"
 )
 
@@ -141,13 +142,13 @@ func TestRemoveMatching(t *testing.T) {
 	defer m.Stop()
 	p := netip.MustParseAddr
 	m.Add([]targets.Target{
-		{Addr: p("10.0.0.1")}, {Addr: p("10.0.0.2"), Domain: "a.com, b.com"},
-		{Addr: p("10.0.1.1")}, {Addr: p("2001:db8::1"), Domain: "b.com"},
+		{Addr: p("10.0.0.1")}, {Addr: p("10.0.0.2"), Labels: targets.ParseLabels("a.com, b.com", netip.Addr{})},
+		{Addr: p("10.0.1.1")}, {Addr: p("2001:db8::1"), Labels: targets.ParseLabels("b.com", netip.Addr{})},
 	})
 	if msg := RemoveMatching(m, "10.0.0.0/24"); msg != "Removed 2 host(s)." {
 		t.Errorf("subnet remove: %s", msg)
 	}
-	if msg := RemoveMatching(m, "b.com"); msg != "Removed 1 host(s)." {
+	if msg := RemoveMatching(m, "B.com"); msg != "Removed 1 host(s)." {
 		t.Errorf("domain remove: %s", msg)
 	}
 	if msg := RemoveMatching(m, "c.com, 10.9.9.9"); msg != "Nothing matched." {
@@ -170,7 +171,7 @@ func TestResolvePTR(t *testing.T) {
 	res := p("9.9.9.9")
 	m.Add([]targets.Target{
 		{Addr: ipOnly},
-		{Addr: withHost, Domain: "orig.example.com", Resolver: res},
+		{Addr: withHost, Labels: targets.ParseLabels("orig.example.com", res)},
 	})
 
 	// No selection / unmonitored.
@@ -187,56 +188,61 @@ func TestResolvePTR(t *testing.T) {
 	}
 
 	// No PTR record found.
-	ptrLookup = func(netip.Addr, []netip.Addr) []string { return nil }
+	ptrLookup = func(netip.Addr, []netip.Addr) []resolve.Hostname { return nil }
 	if msg := ResolvePTR(m, &script{answers: []string{""}}, DNSOptions{}, ipOnly); !strings.Contains(msg, "No PTR record") {
 		t.Errorf("no ptr = %q", msg)
 	}
 
 	// Set hostname on IP-only host without confirmation, passing custom resolver.
 	var gotResolvers []netip.Addr
-	ptrLookup = func(_ netip.Addr, resolvers []netip.Addr) []string {
+	ptrLookup = func(_ netip.Addr, resolvers []netip.Addr) []resolve.Hostname {
 		gotResolvers = resolvers
-		return []string{"ptr1.example.com"}
+		return []resolve.Hostname{{Name: "ptr1.example.com", Resolver: resolvers[0]}}
 	}
 	msg := ResolvePTR(m, &script{answers: []string{"1.1.1.1"}}, DNSOptions{}, ipOnly)
 	if !strings.Contains(msg, "Set hostname") || len(gotResolvers) != 1 || gotResolvers[0] != p("1.1.1.1") {
 		t.Fatalf("set blank domain: msg=%q resolvers=%v", msg, gotResolvers)
 	}
-	if tgt, _ := m.Target(ipOnly); tgt.Domain != "ptr1.example.com" {
-		t.Fatalf("ipOnly domain = %q", tgt.Domain)
+	// The name records the server that gave it, not the system resolver.
+	if tgt, _ := m.Target(ipOnly); len(tgt.Labels) != 1 || tgt.Labels[0] != (targets.Label{Name: "ptr1.example.com", Resolver: p("1.1.1.1")}) {
+		t.Fatalf("ipOnly labels = %+v", tgt.Labels)
 	}
 
 	// Same hostname (case-insensitive) does not prompt to replace.
-	ptrLookup = func(netip.Addr, []netip.Addr) []string { return []string{"ORIG.EXAMPLE.COM"} }
+	ptrLookup = func(netip.Addr, []netip.Addr) []resolve.Hostname {
+		return []resolve.Hostname{{Name: "ORIG.EXAMPLE.COM"}}
+	}
 	sSame := &script{answers: []string{""}}
 	if msg := ResolvePTR(m, sSame, DNSOptions{}, withHost); !strings.Contains(msg, "already") || len(sSame.shown) != 1 {
 		t.Errorf("same hostname: msg=%q prompts=%d", msg, len(sSame.shown))
 	}
 
 	// Different hostname declined -> unchanged.
-	ptrLookup = func(netip.Addr, []netip.Addr) []string { return []string{"new.example.com"} }
+	ptrLookup = func(netip.Addr, []netip.Addr) []resolve.Hostname {
+		return []resolve.Hostname{{Name: "new.example.com"}}
+	}
 	sNo := &script{answers: []string{"", "n"}}
 	if msg := ResolvePTR(m, sNo, DNSOptions{}, withHost); !strings.Contains(msg, "left unchanged") {
 		t.Errorf("declined: msg=%q", msg)
 	}
-	if tgt, _ := m.Target(withHost); tgt.Domain != "orig.example.com" {
-		t.Errorf("declined modified domain: %q", tgt.Domain)
+	if tgt, _ := m.Target(withHost); tgt.Labels.String() != "orig.example.com" {
+		t.Errorf("declined modified labels: %q", tgt.Labels)
 	}
 
-	// Different hostname confirmed with "y" -> replaced, resolver provenance kept.
+	// Different hostname confirmed with "y" -> replaced, resolver included.
 	sYes := &script{answers: []string{"", "y"}}
 	if msg := ResolvePTR(m, sYes, DNSOptions{}, withHost); !strings.Contains(msg, "Updated hostname") {
 		t.Errorf("confirmed: msg=%q", msg)
 	}
-	if tgt, _ := m.Target(withHost); tgt.Domain != "new.example.com" || tgt.Resolver != res {
+	if tgt, _ := m.Target(withHost); len(tgt.Labels) != 1 || tgt.Labels[0] != (targets.Label{Name: "new.example.com"}) {
 		t.Errorf("after confirm: %+v", tgt)
 	}
 
 	// ResolversSet skips resolver prompt.
 	sFlag := &script{answers: []string{"y"}}
-	ptrLookup = func(_ netip.Addr, resolvers []netip.Addr) []string {
+	ptrLookup = func(_ netip.Addr, resolvers []netip.Addr) []resolve.Hostname {
 		gotResolvers = resolvers
-		return []string{"flag.example.com"}
+		return []resolve.Hostname{{Name: "flag.example.com"}}
 	}
 	opt := DNSOptions{ResolversSet: true, Resolvers: []netip.Addr{p("8.8.8.8")}}
 	if msg := ResolvePTR(m, sFlag, opt, withHost); !strings.Contains(msg, "Updated hostname") || len(sFlag.shown) != 1 || gotResolvers[0] != p("8.8.8.8") {
@@ -295,7 +301,7 @@ func TestRemoveZones(t *testing.T) {
 	fresh := func() *monitor.Monitor {
 		m := monitor.New(noop{}, time.Hour, time.Second)
 		t.Cleanup(m.Stop)
-		m.Add([]targets.Target{{Addr: eth0}, {Addr: eth1, Domain: "gw"}})
+		m.Add([]targets.Target{{Addr: eth0}, {Addr: eth1, Labels: targets.Labels{{Name: "gw"}}}})
 		return m
 	}
 	left := func(m *monitor.Monitor) string {
@@ -323,5 +329,56 @@ func TestRemoveZones(t *testing.T) {
 	m = fresh() // blank answer removes just the selected host
 	if Remove(m, &script{answers: []string{""}}, eth0); left(m) != "fe80::1%eth1" {
 		t.Errorf("blank remove: left %q", left(m))
+	}
+}
+
+// Re-resolving asks each name's own servers, also when names from different
+// servers share a host.
+func TestReresolve(t *testing.T) {
+	orig := domainLookup
+	defer func() { domainLookup = orig }()
+	p := netip.MustParseAddr
+	r1, r2 := p("10.0.0.53"), p("10.0.1.53")
+	shared, fresh := p("192.0.2.1"), p("192.0.2.9")
+	var asked map[string]string
+	domainLookup = func(d string, resolvers []netip.Addr, _, _ bool) []resolve.Result {
+		asked[d] = fmt.Sprint(resolvers)
+		out := []resolve.Result{{Addr: shared, Resolver: resolvers[0]}}
+		if d == "both.com" {
+			out = append(out, resolve.Result{Addr: fresh, Resolver: r2})
+		}
+		return out
+	}
+	run := func(answers ...string) (*monitor.Monitor, string) {
+		asked = map[string]string{}
+		m := monitor.New(noop{}, time.Hour, time.Second)
+		t.Cleanup(m.Stop)
+		m.Add([]targets.Target{
+			{Addr: shared, Labels: targets.Labels{{Name: "public.com"}, {Name: "host.corp", Resolver: r1}, {Name: "both.com"}}},
+			{Addr: p("192.0.2.2"), Labels: targets.Labels{{Name: "both.com", Resolver: r2}}},
+		})
+		return m, Reresolve(m, &script{answers: answers}, DNSOptions{RecordsSet: true, WantA: true})
+	}
+
+	m, msg := run("", "") // all names, original resolvers
+	system := fmt.Sprint([]netip.Addr{{}})
+	want := map[string]string{"public.com": system, "host.corp": "[10.0.0.53]", "both.com": fmt.Sprint([]netip.Addr{{}, r2})}
+	if fmt.Sprint(asked) != fmt.Sprint(want) {
+		t.Errorf("asked %v, want %v", asked, want)
+	}
+	if !strings.Contains(msg, "3/3 domain(s), 1 new") {
+		t.Errorf("message %q", msg)
+	}
+	if tg, _ := m.Target(fresh); len(tg.Labels) != 1 || tg.Labels[0] != (targets.Label{Name: "both.com", Resolver: r2}) {
+		t.Errorf("new host labels = %+v", tg.Labels)
+	}
+
+	// An override is for this run only: existing names keep their server.
+	m, _ = run("host.corp", "10.0.1.53")
+	if len(asked) != 1 || asked["host.corp"] != "[10.0.1.53]" {
+		t.Errorf("override asked %v", asked)
+	}
+	if tg, _ := m.Target(shared); tg.Labels[1].Resolver != r1 || len(tg.Labels) != 3 {
+		t.Errorf("override changed the labels to %+v", tg.Labels)
 	}
 }

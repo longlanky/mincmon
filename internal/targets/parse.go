@@ -52,13 +52,11 @@ func (e Entry) RangeLabel() string {
 	return e.RangeStart.String() + "-" + e.RangeEnd.String()
 }
 
-// Target is a monitored host, its (possibly merged) domain label, and the
-// DNS resolver that produced the entry (zero = system resolver). The
-// resolver is provenance: re-resolving the domain queries it again.
+// Target is a monitored host and its names. Each name records the DNS
+// server that produced it: re-resolving the name queries that server again.
 type Target struct {
-	Addr     netip.Addr
-	Domain   string
-	Resolver netip.Addr // zero value = system resolver
+	Addr   netip.Addr
+	Labels Labels
 	// Origin is the subnet ("10.0.0.0/24") or range
 	// ("192.168.1.10-192.168.1.50") the host was expanded from, used to
 	// group hosts in the deltas view. Empty for single IPs, domain results
@@ -417,8 +415,7 @@ func HostCount(p netip.Prefix, limit int) int {
 }
 
 // Dedupe de-duplicates by address, keeping first-seen order. When one
-// address was resolved from several domains their labels are merged as
-// "a.com, b.com". The first recorded resolver wins (zero = system).
+// address was resolved from several domains their labels are merged.
 func Dedupe(in []Target) []Target {
 	idx := map[netip.Addr]int{}
 	var out []Target
@@ -429,37 +426,12 @@ func Dedupe(in []Target) []Target {
 			out = append(out, t)
 			continue
 		}
-		cur := out[i].Domain
-		switch {
-		case t.Domain == "" || t.Domain == cur:
-		case cur == "":
-			out[i].Domain = t.Domain
-		default:
-			if !HasLabel(cur, t.Domain) {
-				out[i].Domain = cur + ", " + t.Domain
-			}
-		}
-		if !out[i].Resolver.IsValid() {
-			out[i].Resolver = t.Resolver
-		}
+		out[i].Labels = out[i].Labels.Merge(t.Labels)
 		if out[i].Origin == "" {
 			out[i].Origin = t.Origin
 		}
 	}
 	return out
-}
-
-// HasLabel reports whether a (possibly merged) domain label contains name.
-// Labels are comma-separated; surrounding spaces are ignored so hand-edited
-// lists like "a.com,b.com" still match.
-func HasLabel(label, name string) bool {
-	name = strings.TrimSpace(name)
-	for _, l := range strings.Split(label, ",") {
-		if strings.TrimSpace(l) == name {
-			return true
-		}
-	}
-	return false
 }
 
 // LooksLikeNetwork reports whether s was probably meant as a subnet but

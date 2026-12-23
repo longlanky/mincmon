@@ -235,17 +235,17 @@ func TestMonitor(t *testing.T) {
 	m := New(fake{}, 10*time.Millisecond, time.Second)
 	defer m.Stop()
 	up, down := netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("192.0.2.1")
-	added := m.Add([]targets.Target{{Addr: up}, {Addr: down, Domain: "x.test"}})
+	added := m.Add([]targets.Target{{Addr: up}, {Addr: down, Labels: targets.Labels{{Name: "x.test"}}}})
 	if len(added) != 2 {
 		t.Fatalf("added %v", added)
 	}
 	// Re-adding fills in a missing label but doesn't duplicate
-	if a := m.Add([]targets.Target{{Addr: up, Domain: "up.test"}}); len(a) != 0 {
+	if a := m.Add([]targets.Target{{Addr: up, Labels: targets.Labels{{Name: "up.test"}}}}); len(a) != 0 {
 		t.Fatalf("re-add added %v", a)
 	}
 	time.Sleep(150 * time.Millisecond)
 	snap := m.Snapshot()
-	if len(snap) != 2 || snap[0].Addr != up || snap[0].Domain != "up.test" {
+	if len(snap) != 2 || snap[0].Addr != up || snap[0].Labels.String() != "up.test" {
 		t.Fatalf("snapshot %+v", snap)
 	}
 	if snap[0].State != Up || snap[0].OK == 0 || snap[0].Latency != 5*time.Millisecond || snap[0].Loss() != 0 {
@@ -262,26 +262,26 @@ func TestMonitor(t *testing.T) {
 	}
 }
 
-func TestTargetAndSetDomain(t *testing.T) {
+func TestTargetAndSetLabels(t *testing.T) {
 	m := New(fake{}, time.Hour, time.Second)
 	defer m.Stop()
 	addr := netip.MustParseAddr("192.0.2.10")
 	res := netip.MustParseAddr("1.1.1.1")
-	m.Add([]targets.Target{{Addr: addr, Domain: "old.example.com", Resolver: res}})
+	m.Add([]targets.Target{{Addr: addr, Labels: targets.Labels{{Name: "old.example.com", Resolver: res}}}})
 
 	got, ok := m.Target(addr)
-	if !ok || got.Domain != "old.example.com" || got.Resolver != res {
+	if !ok || len(got.Labels) != 1 || got.Labels[0] != (targets.Label{Name: "old.example.com", Resolver: res}) {
 		t.Fatalf("Target = %+v, %v", got, ok)
 	}
-	if !m.SetDomain(addr, "new.example.com") {
-		t.Fatal("SetDomain returned false for monitored addr")
+	if !m.SetLabels(addr, targets.Labels{{Name: "new.example.com"}}) {
+		t.Fatal("SetLabels returned false for monitored addr")
 	}
 	got, ok = m.Target(addr)
-	if !ok || got.Domain != "new.example.com" || got.Resolver != res {
-		t.Fatalf("Target after SetDomain = %+v, %v", got, ok)
+	if !ok || len(got.Labels) != 1 || got.Labels[0] != (targets.Label{Name: "new.example.com"}) {
+		t.Fatalf("Target after SetLabels = %+v, %v", got, ok)
 	}
-	if m.SetDomain(netip.MustParseAddr("192.0.2.99"), "x.example.com") {
-		t.Fatal("SetDomain returned true for unmonitored addr")
+	if m.SetLabels(netip.MustParseAddr("192.0.2.99"), nil) {
+		t.Fatal("SetLabels returned true for unmonitored addr")
 	}
 }
 
